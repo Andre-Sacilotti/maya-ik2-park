@@ -377,7 +377,12 @@ struct DMat {
     uint16_t* bf = nullptr;
     int8_t* q = nullptr;
     uint16_t* qd = nullptr;
+    uint8_t* q4 = nullptr;    // (IK2_DRAFT_Q4=1: q in 4 bits - q4_tile's - and q freed)
+    uint16_t* q4d = nullptr;
 };
+// IK2_DRAFT_Q4=1: the drafter's Q8_0 matrices (its layers', its vocabulary's head) in 4 bits - half the bytes a
+// draft reads; the drafts change, never an answer
+const bool g_draft_q4 = getenv("IK2_DRAFT_Q4") && std::atoi(getenv("IK2_DRAFT_Q4"));
 
 struct DLayer {
     bool local = false;
@@ -416,6 +421,17 @@ struct Drafter {
     bool head_tiles = true;               // its product on the tensor cores (q8_tile: sm_80 on), else mv_q8p_cols
     int* shortlist = nullptr;
     float* shortlist_scores = nullptr;
+    // IK2_DRAFT_VOCAB=FILE (tools/ik2_draft_vocab.py): the drafts from those tokens only - the head's rows and the
+    // int8 fold's columns of them gathered (sv_n of them, sv_ids their tokens), the base logits and the Markov
+    // argmax over those, not the whole vocabulary (the drafts only: the target verifies them as before)
+    int sv_n = 0;
+    int* sv_ids = nullptr;
+    int8_t* sv_q8 = nullptr;
+    uint16_t* sv_q8d = nullptr;
+    uint8_t* sv_q4 = nullptr;     // (IK2_DRAFT_Q4: sv_q8 in 4 bits)
+    uint16_t* sv_q4d = nullptr;
+    int8_t* sv_fq = nullptr;
+    uint16_t* sv_fb = nullptr;
     cublasHandle_t blas;
     cudaStream_t s;
     size_t vram = 0;
@@ -503,6 +519,21 @@ __global__ void shortlist_gemv(const int* ids, int n, const uint16_t* W, const f
     if (lane == 0) scores[i] = dot + base[token] + __half2float(__ushort_as_half(bias[token]));
 }
 __global__ void shortlist_pick(int* out, const int* ids) { *out = ids[*out]; }
+// IK2_DRAFT_VOCAB's gathers: the head's rows (planar Q8_0: C int8 and C / 32 FP16 scales a row), the fold's columns
+__global__ void sv_rows_kernel(const int8_t* q8, const uint16_t* q8d, const int* ids, int C, int8_t* oq,
+                               uint16_t* od) {
+    const int i = blockIdx.x, t = ids[i];
+    for (int c = threadIdx.x; c < C; c += blockDim.x) oq[(size_t) i * C + c] = q8[(size_t) t * C + c];
+    for (int c = threadIdx.x; c < C / 32; c += blockDim.x) od[(size_t) i * (C / 32) + c] = q8d[(size_t) t * (C / 32) + c];
+}
+__global__ void sv_cols_kernel(const int8_t* fq, const uint16_t* fb, int ld, const int* ids, int n, int R, int8_t* oq,
+                               uint16_t* ob) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int t = ids[i];
+    for (int r = 0; r < R; ++r) oq[(size_t) r * n + i] = fq[(size_t) r * ld + t];
+    ob[i] = fb[t];
+}
 __global__ void scale_rows_kernel(const float* x, const float* sc, int n, float* y) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = x[i] * sc[i];
@@ -550,7 +581,8 @@ void gemm_h(Drafter* d, const uint16_t* W, int N, int K, const void* X, int T, f
 }
 // Y [T][N] (ldy) = X [T][K] . W^T, X as act() made it: BF16 for a BF16 matrix, FP16 for a Q8_0 one
 void gemm(Drafter* d, const DMat& W, int N, int K, const uint16_t* X, int T, float* Y, int ldy) {
-    if (W.q) k::q8_tile(W.q, W.qd, N, K, X, T, Y, ldy, d->s);
+    if (W.q4) k::q4_tile(W.q4, W.q4d, N, K, X, T, Y, ldy, d->s);
+    else if (W.q) k::q8_tile(W.q, W.qd, N, K, X, T, Y, ldy, d->s);
     else gemm_bf(d, W.bf, N, K, X, T, Y, ldy);
 }
 void act(Drafter* d, const float* x, size_t n, uint16_t* y) {
@@ -648,6 +680,22 @@ DMat load_mat(Drafter* d, const Src& s, const std::vector<std::string>& names, c
                 std::memcpy(&sc[b], p, 2);
                 std::memcpy(&q[b * 32], p + 2, 32);
             }
+        }
+        if (g_draft_q4 && d->head_tiles) {   // (the Q8_0 copy a temporary: freed once converted)
+            int8_t* tq = nullptr;
+            uint16_t* td = nullptr;
+            cu(cudaMalloc(&tq, n), "drafter q4");
+            cu(cudaMalloc(&td, n / 32 * 2), "drafter q4");
+            cu(cudaMemcpy(tq, q.data(), n, cudaMemcpyHostToDevice), "upload");
+            cu(cudaMemcpy(td, sc.data(), n / 32 * 2, cudaMemcpyHostToDevice), "upload");
+            m.q4 = dalloc<uint8_t>(n / 2);
+            m.q4d = dalloc<uint16_t>(n / 32);
+            k::q8_to_q4(tq, td, n, m.q4, m.q4d, nullptr);
+            cu(cudaDeviceSynchronize(), "drafter q4");
+            cu(cudaFree(tq), "drafter q4");
+            cu(cudaFree(td), "drafter q4");
+            d->vram += n / 2 + n / 16;
+            return m;
         }
         m.q = dalloc<int8_t>(n);
         m.qd = dalloc<uint16_t>(n / 32);
@@ -960,6 +1008,33 @@ void propose_launches(Drafter* d, int anchor, const float* anchor_h, int P, cons
     k::rms(d->res, d->norm, T, C, d->eps, d->h, d->s);   // the draft hidden, rows 1 .. 7 used
     // base logits of rows 1 .. 7 through the target's head
     k::to_f16(d->h + C, (size_t) proposals * C, (uint16_t*) d->x16, d->s);
+    if (d->sv_n) {   // (IK2_DRAFT_VOCAB: its rows only, then the Markov head over them)
+        const int N = d->sv_n;
+        if (d->sv_q4)
+            k::q4_tile(d->sv_q4, d->sv_q4d, N, C, (const uint16_t*) d->x16, proposals, d->base, N, d->s);
+        else if (d->head_tiles)
+            k::q8_tile(d->sv_q8, d->sv_q8d, N, C, (const uint16_t*) d->x16, proposals, d->base, N, d->s);
+        else
+            k::mv_q8p_cols(d->sv_q8, d->sv_q8d, N, C, d->h + C, C, proposals, d->base, N, d->s);
+        cu(cudaMemsetAsync(d->state, 0, d->R * 4, d->s), "state");
+        const int rk = 2 * d->R + 2 * C;
+        for (int t = 0; t < proposals; ++t) {
+            k::rnn_inputs(d->state, d->w1, d->toks + t, d->h + (size_t) (t + 1) * C, d->f_rnn, d->R, C, d->rnn_in,
+                          d->s);
+            if (dyn)
+                rnn_proj_bf_kernel<<<(unsigned) ((3 * d->R + 3) / 4), 128, 0, d->s>>>(d->rnn_w, d->rnn_in, 3 * d->R,
+                                                                                      rk, d->proj);
+            else
+                gemm_bf(d, d->rnn_w, 3 * d->R, rk, d->rnn_in, 1, d->proj, 3 * d->R);
+            k::rnn_gates(d->proj, d->rnn_b, d->R, d->state, d->latent, d->s);
+            scale_rows_kernel<<<1, 256, 0, d->s>>>(d->latent, d->fold_sc, d->R, d->fold_xs);
+            k::argmax_gemv_i8(d->sv_fq, N, d->fold_xs, d->base + (size_t) t * N, d->sv_fb, d->R, N, d->toks + t + 1,
+                              d->s, d->par, t + 1, d->noise_cap, d->sv_ids);
+            shortlist_pick<<<1, 1, 0, d->s>>>(d->toks + t + 1, d->sv_ids);
+        }
+        cu(cudaMemcpyAsync(d->h_out, d->toks + 1, proposals * 4, cudaMemcpyDeviceToHost, d->s), "tokens");
+        return;
+    }
     if (d->head_q8 && !d->head_tiles)
         k::mv_q8p_cols(d->head_q8, d->head_q8d, n_rows, C, d->h + C, C, proposals, d->base, n_rows, d->s);
     else if (d->head_q8)
@@ -1063,6 +1138,56 @@ void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) {
 #else
     d->head_tiles = major >= 8;   // (no mma.sync m16n8k16 before Ampere)
 #endif
+    const char* vf = getenv("IK2_DRAFT_VOCAB");
+    if (!vf || !*vf) return;
+    if (!d->fold_q || d->shortlist || d->C % 32) {
+        std::printf("NOTE IK2_DRAFT_VOCAB: the drafter's fold is not int8 - the whole vocabulary as before\n");
+        return;
+    }
+    std::vector<int> ids;
+    if (FILE* f = std::fopen(vf, "r")) {
+        long v = 0;
+        int c, have = 0;
+        while ((c = std::fgetc(f)) != EOF) {
+            if (c >= '0' && c <= '9') v = v * 10 + (c - '0'), have = 1;
+            else if (have) {
+                if (v < d->n_rows) ids.push_back((int) v);
+                v = 0, have = 0;
+            }
+        }
+        if (have && v < d->n_rows) ids.push_back((int) v);
+        std::fclose(f);
+    }
+    const int N = (int) ids.size() / 64 * 64;
+    if (N < 64) {
+        std::fprintf(stderr, "IK2_DRAFT_VOCAB=%s: fewer than 64 token ids in it\n", vf);
+        std::exit(1);
+    }
+    const int C = d->C, R = d->R;
+    {
+        Track kept(&d->mem);
+        d->sv_ids = dalloc<int>(N);
+        d->sv_q8 = dalloc<int8_t>((size_t) N * C);
+        d->sv_q8d = dalloc<uint16_t>((size_t) N * C / 32);
+        d->sv_fq = dalloc<int8_t>((size_t) R * N);
+        d->sv_fb = dalloc<uint16_t>(N);
+    }
+    cu(cudaMemcpy(d->sv_ids, ids.data(), (size_t) N * 4, cudaMemcpyHostToDevice), "IK2_DRAFT_VOCAB");
+    sv_rows_kernel<<<N, 256, 0, d->s>>>(q8, q8d, d->sv_ids, C, d->sv_q8, d->sv_q8d);
+    sv_cols_kernel<<<(N + 255) / 256, 256, 0, d->s>>>(d->fold_q, d->fold_b, d->n_rows, d->sv_ids, N, R, d->sv_fq,
+                                                      d->sv_fb);
+    cu(cudaStreamSynchronize(d->s), "IK2_DRAFT_VOCAB");
+    if (g_draft_q4 && d->head_tiles) {   // (its 4 bits beside the Q8_0 rows, which the row-dot path keeps)
+        Track kept(&d->mem);
+        d->sv_q4 = dalloc<uint8_t>((size_t) N * C / 2);
+        d->sv_q4d = dalloc<uint16_t>((size_t) N * C / 32);
+        k::q8_to_q4(d->sv_q8, d->sv_q8d, (size_t) N * C, d->sv_q4, d->sv_q4d, d->s);
+        cu(cudaStreamSynchronize(d->s), "IK2_DRAFT_VOCAB q4");
+    }
+    d->sv_n = N;
+    const size_t add = (size_t) N * (C + C / 16 + R + 6);
+    d->vram += add;
+    std::printf("drafter: its drafts from %d tokens (IK2_DRAFT_VOCAB=%s), %.0f MiB more\n", N, vf, add / 1048576.0);
 }
 
 }  // namespace ik2::draft

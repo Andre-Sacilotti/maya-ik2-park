@@ -64,11 +64,15 @@ struct RmsOuts {
     const float* w[3] = {};
     uint16_t* y16[3] = {};
     float* y32[3] = {};
+    float* yh = nullptr;   // (y32[0] also here - two GPUs: the visit's x slot in mapped host memory; the vec4 path's)
 };
 /// Fused attn_res + per-query RMSNorm (res_eps for attn_res, rms_eps for output RMSNorm); writes FP16 outs.y16[qi]
 /// and optional F32 outs.y32[qi] (outs.w[qi] may be null).  nq <= 3.
 void attn_res_rms_f16(const ResStates& states, int n, const float* q, int nq, int T, int C, float res_eps,
                       float rms_eps, const RmsOuts& outs, cudaStream_t s);
+/// rms (rows of D, weights w) into y and also into yh (mapped host memory: the other GPU's copy); false: not done
+/// (D or an address not a multiple of 4 floats) - the caller's rms then
+bool rms_h(const float* x, const float* w, int rows, int D, float eps, float* y, float* yh, cudaStream_t s);
 
 /// One head's attention weights in place over lg [Tq][nk] = q . k (raw dots): query i at position qpos0 + i, key j at
 /// kpos0 + j, dist = their difference;  logit = lg * qk_scale + (0 <= dist < extent ? r[i] . proj[dist] : 0), masked
@@ -205,6 +209,9 @@ void softcap(float* x, size_t n, float cap, cudaStream_t s);
 struct LoopGate {
     const float *x, *m, *D, *F, *G;
     float* y;
+    // (the weights as BF16 - every value exact in BF16, the file's F32 its BF16 widened - read instead of D, F and G
+    //  by loop_gates' token and window kernels: half the bytes, the same bits; null: the F32 ones)
+    const uint16_t *D16 = nullptr, *F16 = nullptr, *G16 = nullptr;
 };
 void loop_gates(const LoopGate* gates, int n, int T, int C, int R, float eps, float* sc, cudaStream_t s);
 void loop_gate(const float* x, const float* m, const float* D, const float* F, const float* G, int T, int C, int R,
@@ -216,6 +223,13 @@ void loop_gate(const float* x, const float* m, const float* D, const float* F, c
 /// (F32).  scratch: cand_scratch(n) ints.
 size_t cand_scratch(int n);
 void cand_topk(const float* x, int n, float lo, float hi, int K, int cap, int* scratch, int* out, cudaStream_t s);
+/// cand_topk's out for a row whose other part another GPU took (IK2_HEAD_SPLIT): other [cand_bins()] its histogram,
+/// [1] its candidates' count (its own threshold's), [ocap] their tokens, [ocap] their values (host memory) - the
+/// candidates of the whole row (the other's count over ocap: a count over cap)
+void cand_topk_merge(const float* x, int n, float lo, float hi, int K, int cap, int* scratch, const int* other,
+                     int ocap, int* out, cudaStream_t s);
+int cand_bins();
+int cand_parts(int n);   // (cand_topk's histogram parts for n values: scratch [cand_parts(n)][cand_bins()])
 /// The same gate over a chunk of tokens with its products taken as matrix products by the caller (loop_gates'
 /// kernels are a token's): loop_gate_mix gives g [T][R] = a1 / rms(x) + a2 / rms(m) of a1 = x D_x^T, a2 = m D_m^T
 /// ([T][R]); loop_gate_blend y = (1 - tanh f) x + tanh(gn) m of f = g F, gn = g G ([T][C]; n = T C; y may be x).
@@ -355,6 +369,14 @@ struct MvAlt {
 /// tensor cores (a value times its block scale rounded to FP16, as the prompt path's decode_q8p_f16).
 void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
              cudaStream_t s);
+/// q8_tile with the block scales on the int8 values' sums (F32) - no FP16 rounding of the weights
+void q8_tile_post(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
+                  cudaStream_t s);
+/// (the drafter in 4 bits, IK2_DRAFT_Q4) the same for q8_to_q4's matrices: values [N][K / 2], scales [N][K / 32]
+void q4_tile(const uint8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
+             cudaStream_t s);
+/// planar Q8_0 of n values (q8 [n], d8 [n / 32]) as q4_tile's (q4 [n / 2], d4 [n / 32]): Q4_0's rounding
+void q8_to_q4(const int8_t* q8, const uint16_t* d8, size_t n, uint8_t* q4, uint16_t* d4, cudaStream_t s);
 void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, const MvConv& c0,
                  const MvConv& c1, cudaStream_t s, const MvAlt& a0 = MvAlt{}, const MvAlt& a1 = MvAlt{});
 void decode_q8p_f16(const int8_t* q, const uint16_t* d, size_t n, uint16_t* out, cudaStream_t s);
@@ -515,8 +537,12 @@ inline float gumbel_noise(uint64_t salt, int pos, int token) {
 /// par (or null): the sampled drafts' noise - par[0] the block's position, par[2], par[3] the salt, par[4] the bits of
 /// 1 / temperature (0: none) - then the token is the argmax of cap tanh(logit / cap) / temperature + gumbel_noise(salt,
 /// par[0] + pos_off, v).
+/// ids (or null): column v is token ids[v] - its noise gumbel_noise(salt, ..., ids[v]); *out stays the column.
+/// the Q6_K window products' input buffers allocated now on the current GPU (before a graph is captured)
+void q6k_cols_reserve();
 void argmax_gemv_i8(const int8_t* W, int ld, const float* xs, const float* base, const uint16_t* bias_f16, int R, int n,
-                    int* out, cudaStream_t s, const int* par = nullptr, int pos_off = 0, float cap = 0.0f);
+                    int* out, cudaStream_t s, const int* par = nullptr, int pos_off = 0, float cap = 0.0f,
+                    const int* ids = nullptr);
 /// *out = argmax over v < n of (base[v] + bias_f16[v] + sum_{r<R} W[r * ld + v] * x[r]), where W is [R][ld] FP16,
 /// x is [R] F32, base (optional) is [n] F32, bias_f16 (optional) is [n] FP16.  Ties: the lower index.
 void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* base, const uint16_t* bias_f16,
@@ -581,9 +607,20 @@ void rms_f16_jobs(const float* const* x, const float* const* w, uint16_t* const*
                   int rows, int D, float eps, cudaStream_t s);
 /// route()'s picks of a window (S = T K <= 64 slots) grouped by expert on the device: blob [S], n [S] (0 past the
 /// last group), tok / row [S][kGroupMax], and a slot's sg, su, wt (down's scale folded) and inv (the slot).
+/// sp (two GPUs, IK2_TWO_DYN): where [E] - 0 GPU 0 runs the expert, 1 GPU 1, 2 both hold it; those given to a GPU a
+/// window at a time, the same on both (side 0: GPU 0's call - tab's for its own, kHeldElsewhere for GPU 1's; side 1:
+/// alt's for its own, null for GPU 0's)
+struct TwoSplit {
+    const uint8_t* where = nullptr;
+    const uint8_t* const* alt = nullptr;
+    int side = 0;
+    float off = 0.0f;
+    bool dyn = false;                       // (false: where only counted - stat - each expert where its table says)
+    unsigned long long* stat = nullptr;     // (GPU 0's experts, GPU 1's, windows: added to)
+};
 void group_route(const int* top, const float* w, int S, int K, const uint8_t* const* tab, const float* sg_t,
                  const float* su_t, const float* sd_t, const uint8_t** blob, int* n, int* tok, int* row, float* sg,
-                 float* su, float* wt, int* inv, cudaStream_t s);
+                 float* su, float* wt, int* inv, cudaStream_t s, TwoSplit sp = TwoSplit{});
 /// group_route's groups of NVFP4 experts on the tensor cores: gate | up (the input as f16_limbs_rows' limbs) to
 /// h [slot][F] through the capped SwiGLU; down from h to y [slot][C].  G: the launch's groups (those past the last
 /// return at once); T: the window's tokens (a group's members).
@@ -593,6 +630,12 @@ void experts_block_gu(const uint8_t* const* blob, const int* n, const int* tok, 
                       float ucap, uint16_t* h, cudaStream_t s);
 void experts_block_down(const uint8_t* const* blob, const int* n, const int* row, int G, size_t off_down, int C,
                         int F, const uint16_t* h, float* y, cudaStream_t s);
+/// The same with the rows written into host memory yh ([slot][C], mapped) as they are made, then *flag = *seq once
+/// every block's are out (done: a device counter at 0); false: not on this GPU (then experts_block_down)
+extern unsigned long long* g_wait_acc1;
+extern int g_wait_v;   // (IK2_WAIT_PROF: the visit host_flag_kernel's launch is for)   // (IK2_WAIT_PROF: GPU 1's span counters - ik2_main's TwoGpu::w1)
+bool experts_block_down_host(const uint8_t* const* blob, const int* n, const int* row, int G, size_t off_down, int C,
+                             int F, const uint16_t* h, float* yh, int* flag, const int* seq, int* done, cudaStream_t s);
 /// prep_qkv_r_*_at for the T tokens of a window: q and r rows q_ld and r_ld floats apart (q16 [T][H][D]), the
 /// positions pos [T] on the device; sinks for each token (sink_x [T][sink_k], sink_y [T][H]).
 void prep_qkv_r_fp8_block(float* q, int q_ld, const float* q_clip, const float* k_in, uint8_t* kc, const float* v_in,
