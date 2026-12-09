@@ -10229,9 +10229,12 @@ int main(int argc, char** argv) {
         // path's two - not --parallel, KV streaming or tensor parallel.  IK2_PARK_DISK=dir: when the pinned RAM falls
         // short, the oldest conversation parked in it (an agent's, its subagents being newer) moves its rows to a
         // file in dir and stays there for good - the copy out after that writes the rows new since the last only,
-        // the points and the drafter's state staying in pinned RAM; an agent and a subagent both at the whole
-        // context so; the file sparse, unlinked as made (gone when the engine ends), 20 GiB of that disk always left
-        // free.  (A drafter whose context is a ring shorter
+        // the points and the drafter's state staying in host RAM (pageable: they are staged by the copies, never
+        // DMA'd, so the disk fallback does not depend on the pinned budget); an agent and a subagent both at the
+        // whole context so; the file sparse, unlinked as made (gone when the engine ends), 20 GiB of that disk
+        // always left free.  A conversation that cannot pin even one chunk still goes there: its fixed block and
+        // the staging are pageable, so a low-RAM switch writes it to the disk instead of losing it (08/12).  (A
+        // drafter whose context is a ring shorter
         // than the conversation - IK2_DRAFT_CTX, the offload plan's 60K - keeps its last positions only; one that went
         // back before coming out can lack a few of them coming back: its drafts read stale rows there, as they do
         // without parking, and the model's own tokens check every draft.)
@@ -10341,7 +10344,7 @@ int main(int argc, char** argv) {
                       park_dir.empty() ? "" : "; the rest on the disk in ", park_dir.c_str());
         }
         const size_t park_file_b = (size_t) ((ctx + kParkChunk - 1) / kParkChunk) * park_chunk_b;
-        // IK2_PARK_DISK: O_DIRECT's steps (every row a multiple of 512 bytes), through 64 MiB of pinned staging
+        // IK2_PARK_DISK: O_DIRECT's steps (every row a multiple of 512 bytes), through 64 MiB of staging
         constexpr size_t kParkStage = (size_t) 64 << 20;
         bool park_disk_ok = park_on && !park_dir.empty();
         for (const ParkBuf& B : park_bufs) park_disk_ok = park_disk_ok && B.rb % 512 == 0 && B.rb <= kParkStage;
@@ -10349,7 +10352,10 @@ int main(int argc, char** argv) {
         const bool park_keep = park_keep_want && park_disk_ok;
         if (park_on && park_keep_want && !park_keep) park_note("IK2_PARK_KEEP off: it needs IK2_PARK_DISK");
         const size_t park_fixed_pad = (park_fixed_b + 4095) & ~(size_t) 4095;   // (the fixed block on O_DIRECT's steps)
-        const size_t park_fixed_alloc = park_keep ? park_fixed_pad : park_fixed_b;
+        // The fixed block is host memory, never DMA'd: state_copy/park_dwin_copy stage it exactly as the snapshots'
+        // host rows.  Pageable (4096-aligned for a kept conversation's O_DIRECT) and out of the pinned budget, so
+        // the floor of free RAM never keeps a conversation from going to the disk.
+        const size_t park_fixed_alloc = park_fixed_pad;
         uint64_t park_fp = 0;   // (IK2_PARK_KEEP: what a kept conversation must have been made with)
         if (park_keep) {
             std::string fs = "ik2 park keep v1|ctx " + std::to_string(ctx) + " win " + std::to_string(c.window) +
@@ -10407,6 +10413,15 @@ int main(int argc, char** argv) {
             }
             P.dwin = q;
         };
+        // a slot's fixed block: pageable host RAM - the pinned budget and its floor are for the rows only
+        auto park_fixed_get = [&](Parked& P) -> bool {
+            if (P.fixed) return true;
+            void* p = nullptr;
+            if (posix_memalign(&p, 4096, park_fixed_alloc) != 0) return false;
+            P.fixed = (uint8_t*) p;
+            park_layout(P);
+            return true;
+        };
         auto park_lend_set = [&]() {
             g_lend_keep = 0;
             if (park_lend)
@@ -10458,15 +10473,20 @@ int main(int argc, char** argv) {
             P.chunks.clear();
             P.disk = true;
             P.wr_b += wrote, park_tot.wr_b += wrote;
-            park_note("a parked conversation of %d positions to the disk: %.2f GiB written in %.0f ms", P.n_host,
-                      wrote / 1073741824.0, (now() - t0) * 1e3);
+            if (P.n_host)
+                park_note("a parked conversation of %d positions to the disk: %.2f GiB written in %.0f ms", P.n_host,
+                          wrote / 1073741824.0, (now() - t0) * 1e3);
+            else
+                park_note("placing a new conversation on the disk: %.2f GiB written in %.0f ms",
+                          wrote / 1073741824.0, (now() - t0) * 1e3);
             return true;
         };
-        auto park_drop = [&](int si) {   // (its chunks to the free list; its fixed block stays the slot's)
+        auto park_drop = [&](int si) {   // (its chunks to the free list; its fixed block released)
             Parked& P = parked[si];
             if (P.disk) park_disk_size(P, 0), P.disk = false;   // (its file kept, empty)
             for (uint8_t* ch : P.chunks) park_free.push_back(ch);
             P.chunks.clear();
+            if (P.fixed) std::free(P.fixed), P.fixed = nullptr;
             P.used = false, P.n_host = 0;
             P.conv = 0, P.sub = false;
             P.ins = P.outs = 0, P.in_ms = P.out_ms = 0, P.wr_b = P.saved = 0, P.t_used = 0;
@@ -10512,10 +10532,9 @@ int main(int argc, char** argv) {
                 if (P.sub) return (!P.disk && park_to_disk(si)) || evict(true);
                 return evict(true) || demote() || evict(false);
             };
-            while (!P.fixed) {
-                P.fixed = park_alloc(park_fixed_alloc);
-                if (P.fixed) park_layout(P);
-                else if (!make_room()) return false;
+            if (!park_fixed_get(P)) {
+                park_note("no host RAM for a conversation of %d positions", n);
+                return false;
             }
             const size_t need = ((size_t) n + kParkChunk - 1) / kParkChunk;
             while (!P.disk && P.chunks.size() < need) {
@@ -10529,11 +10548,13 @@ int main(int argc, char** argv) {
         };
         // rows [p0, p1) of every buffer, to slot P's chunks or back (a ring: its last cap positions)
         // (a disk slot's: through the staging buffer, in the file's order; false: a read or write failed)
+        // The staging is pageable (4096-aligned for O_DIRECT) like the fixed block: a copy to or from the disk must
+        // not need pinned RAM either, or the low-RAM case that sends a conversation to the disk would fail at it.
         auto park_rows_disk = [&](Parked& P, int p0, int p1, bool save) -> bool {
-            if (!park_stage && cudaHostAlloc((void**) &park_stage, kParkStage, cudaHostAllocPortable) != cudaSuccess) {
-                (void) cudaGetLastError();
-                park_stage = nullptr;
-                return false;
+            if (!park_stage) {
+                void* p = nullptr;
+                if (posix_memalign(&p, 4096, kParkStage) != 0) return false;
+                park_stage = (uint8_t*) p;
             }
             struct Seg {
                 size_t fo, so, len;
@@ -10803,7 +10824,7 @@ int main(int argc, char** argv) {
             park_note("kept %d conversations on the disk for the next start (%.0f ms)", kept, (now() - t0) * 1e3);
         };
         // IK2_PARK_KEEP, the engine starting: the conversations a former engine with this setup kept, the newest
-        // IK2_PARK_N of them, back as parked conversations on the disk (their fixed blocks read to pinned RAM, their
+        // IK2_PARK_N of them, back as parked conversations on the disk (their fixed blocks read to host RAM, their
         // rows read when a request takes them); the .meta files deleted as read, the files of none taken deleted
         auto park_load_all = [&]() {
             namespace fs = std::filesystem;
@@ -10839,9 +10860,8 @@ int main(int argc, char** argv) {
                 while (si < (int) parked.size() && parked[si].used) ++si;
                 if (si >= (int) parked.size()) break;
                 Parked& P = parked[si];
-                if (!P.fixed && (P.fixed = park_alloc(park_fixed_alloc)) != nullptr) park_layout(P);
-                if (!P.fixed) {   // (the RAM short now: this one and the newer ones left on the disk for a later start)
-                    park_note("kept: no pinned RAM for a conversation of %d positions: %zu left on the disk",
+                if (!park_fixed_get(P)) {   // (the RAM short now: this one and the newer ones left for later)
+                    park_note("kept: no host RAM for a conversation of %d positions: %zu left on the disk",
                               m.n_host, found.size() - fi);
                     for (size_t j = fi; j < found.size(); ++j)
                         if (park_meta_write(found[j].second + ".meta", found[j].first)) taken.push_back(found[j].second);
