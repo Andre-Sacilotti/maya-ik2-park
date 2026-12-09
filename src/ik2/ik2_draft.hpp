@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ik2::draft {
@@ -71,5 +72,10 @@ void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d);
 void propose_times(double* submit_ms, double* wait_ms);
 /// VRAM it holds, bytes.
 size_t bytes(const Drafter* d);
+/// A conversation's state, for the engine to copy out and back (IK2_PARK): the context cache of the layer without a
+/// window - K and V, a position's bytes, its rows (position p at row p % cap, the drafter's stream) ...
+void context_cache(Drafter* d, uint8_t** k, uint8_t** v, size_t* row_bytes, int* cap);
+/// ... and the rest of it, whole: the window layers' rings and f_rnn (device buffers and their bytes).
+void window_state(Drafter* d, std::vector<std::pair<void*, size_t>>& out);
 
 }  // namespace ik2::draft

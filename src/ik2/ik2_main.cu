@@ -70,13 +70,17 @@ static inline int munmap(void*, size_t) { return 0; }
 #include <sys/mman.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
+#include <linux/falloc.h>
 #endif
 #endif
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cctype>
 #include <filesystem>
 #include <fstream>
@@ -86,6 +90,7 @@ static inline int munmap(void*, size_t) { return 0; }
 #include <mutex>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -482,6 +487,154 @@ cudaStream_t g_kv_cs = nullptr;
 cudaEvent_t g_ring_ready[kKvRing] = {}, g_ring_done[kKvRing] = {};
 bool g_kv_streaming = false;               // any visit streamed (the token and block paths without their graphs)
 int g_depth = 0;            // IK2_DEPTH=N (CLI tests): the prompt placed at position N, the cache before it zeros
+// IK2_PARK's lines: "NOTE park: ..." (the server shows a request's NOTE lines)
+void park_note(const char* fmt, ...) {
+    char b[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    std::printf("NOTE park: %s\n", b);
+    std::fflush(stdout);
+}
+// IK2_PARK_DISK's file: made in dir and unlinked at once (the system frees it when the engine ends, however it
+// ends), bytes long and sparse, read and written past the page cache (O_DIRECT: no RAM of the system's taken, none
+// it counts as available while it is not); -1 if it cannot be (Linux only).  path (IK2_PARK_KEEP): kept under a name
+// instead, dir/conv-XXXXXX.kv, its name there - a conversation that outlives the engine
+int park_file_open(const std::string& dir, size_t bytes, std::string* path = nullptr) {
+#if defined(__linux__)
+    mkdir(dir.c_str(), 0700);
+    std::string tpl = dir + (path ? "/conv-XXXXXX.kv" : "/ik2-park-XXXXXX");
+    int fd = path ? mkstemps(tpl.data(), 3) : mkstemp(tpl.data());
+    if (fd < 0) return -1;
+    if (path) *path = tpl;
+    else unlink(tpl.c_str());
+    if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_DIRECT) != 0 || ftruncate(fd, (off_t) bytes) != 0) {
+        close(fd);
+        if (path) unlink(tpl.c_str()), path->clear();
+        return -1;
+    }
+    return fd;
+#else
+    (void) dir, (void) bytes, (void) path;
+    return -1;
+#endif
+}
+// IK2_PARK_KEEP: what a kept conversation's file holds beside its rows - the setup it was made with (fp: the
+// layout's and the files' hash; another engine, model, overlay, KV type or context reads none of it), its tokens,
+// their signatures, the last logits and its two points.  Written beside the file (conv-XXXXXX.kv.meta) when the
+// engine ends, read and deleted when it starts: a conversation the engine took back and then lost to a crash never
+// comes back half overwritten - it is gone, as without IK2_PARK_KEEP.
+struct ParkMeta {
+    uint64_t fp = 0, stamp = 0;
+    int n_host = 0, p0 = -1, p1 = -1;
+    bool abl = false;
+    std::vector<int> hist;
+    std::vector<uint64_t> sig;
+    std::vector<float> last;
+};
+constexpr char kParkMagic[8] = {'I', 'K', '2', 'K', 'E', 'E', 'P', '1'};
+bool park_meta_write(const std::string& path, const ParkMeta& m) {
+    const std::string tmp = path + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    auto put = [&](const void* p, size_t n) { return std::fwrite(p, 1, n, f) == n; };
+    auto vec = [&](const auto& v) {
+        const uint64_t n = v.size();
+        return put(&n, 8) && (n == 0 || put(v.data(), n * sizeof(v[0])));
+    };
+    const int8_t abl = m.abl;
+    bool ok = put(kParkMagic, 8) && put(&m.fp, 8) && put(&m.stamp, 8) && put(&m.n_host, 4) && put(&m.p0, 4) &&
+              put(&m.p1, 4) && put(&abl, 1) && vec(m.hist) && vec(m.sig) && vec(m.last);
+    ok = std::fflush(f) == 0 && ok;
+#if defined(__linux__)
+    ok = ok && fsync(fileno(f)) == 0;
+#endif
+    ok = std::fclose(f) == 0 && ok;
+    if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+bool park_meta_read(const std::string& path, ParkMeta& m) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    auto get = [&](void* p, size_t n) { return std::fread(p, 1, n, f) == n; };
+    auto vec = [&](auto& v) {
+        uint64_t n = 0;
+        if (!get(&n, 8) || n > ((uint64_t) 1 << 28)) return false;
+        v.resize(n);
+        return n == 0 || get(v.data(), n * sizeof(v[0]));
+    };
+    char magic[8] = {};
+    int8_t abl = 0;
+    const bool ok = get(magic, 8) && std::memcmp(magic, kParkMagic, 8) == 0 && get(&m.fp, 8) && get(&m.stamp, 8) &&
+                    get(&m.n_host, 4) && get(&m.p0, 4) && get(&m.p1, 4) && get(&abl, 1) && vec(m.hist) &&
+                    vec(m.sig) && vec(m.last);
+    std::fclose(f);
+    m.abl = abl != 0;
+    return ok;
+}
+// the file's data on the disk (false: an error)
+bool park_file_sync(int fd) {
+#if defined(__linux__)
+    return fdatasync(fd) == 0;
+#else
+    (void) fd;
+    return false;
+#endif
+}
+uint64_t park_fnv(const std::string& s) {
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char ch : s) h = (h ^ ch) * 1099511628211ull;
+    return h;
+}
+// a file's identity for the fingerprint: its size and modification time ("-" when it is not there)
+std::string park_file_id(const std::string& f) {
+    std::error_code ec;
+    if (f.empty()) return "-";
+    const auto size = std::filesystem::file_size(f, ec);
+    if (ec) return "-";
+    const auto t = std::filesystem::last_write_time(f, ec).time_since_epoch().count();
+    return std::to_string((long long) size) + "@" + std::to_string((long long) t);
+}
+// len bytes at off written from buf, or read to it (O_DIRECT: buf, len and off on 512-byte steps); false: an error
+bool park_file_io(int fd, void* buf, size_t len, size_t off, bool write) {
+#if defined(__linux__)
+    uint8_t* b = (uint8_t*) buf;
+    while (len) {
+        const ssize_t r = write ? pwrite(fd, b, len, (off_t) off) : pread(fd, b, len, (off_t) off);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        b += r, len -= (size_t) r, off += (size_t) r;
+    }
+    return true;
+#else
+    (void) fd, (void) buf, (void) len, (void) off, (void) write;
+    return false;
+#endif
+}
+// its blocks for [off, off + len) taken before the rows go in (a full disk a failure here, not a SIGBUS in a copy);
+// false: no room, or less than 20 GiB would be left on that disk
+bool park_file_alloc(int fd, size_t off, size_t len) {
+#if defined(__linux__)
+    struct statvfs fs {};
+    if (fstatvfs(fd, &fs) == 0 && (size_t) fs.f_bavail * fs.f_frsize < len + ((size_t) 20 << 30)) return false;
+    return fallocate(fd, 0, (off_t) off, (off_t) len) == 0;
+#else
+    (void) fd, (void) off, (void) len;
+    return false;
+#endif
+}
+// [off, off + len) given back: its blocks, and its pages in the page cache - those not yet written never are
+void park_file_punch(int fd, size_t off, size_t len) {
+#if defined(__linux__)
+    if (len) (void) fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t) off, (off_t) len);
+#else
+    (void) fd, (void) off, (void) len;
+#endif
+}
 // the RAM the system has free now (bytes; 0 unknown)
 size_t host_ram_avail() {
 #ifdef _WIN32
@@ -3518,6 +3671,7 @@ struct LendState {
     double t_lend = 0;
 };
 LendState g_lend;
+int g_lend_keep = 0;    // (IK2_PARK: the longest parked conversation - its rows lend nothing, so taking it back gives none back)
 int kLendRoom = 8192;   // positions kept free above a request's prompt and the latest token (IK2_LEND_ROOM: tests)
 constexpr int kLendGuard = 1024;  // a token or chunk this near a lent expert gives it back first
 constexpr int kLendBatch = 64;    // experts a batch (~0.3 GB; one in flight, the next started at a token's start)
@@ -4062,7 +4216,7 @@ void lend_grow(Model& M, int end) {
 inline void lend_check(Model& M, int end, bool token = false) {
     if (!g_lend.on) return;
     if (token && g_lend.want >= 0) {
-        const int w = std::max(g_lend.want, end);
+        const int w = std::max({g_lend.want, end, g_lend_keep});
         g_lend.want = -1;
         lend_grow(M, w);
     }
@@ -7535,7 +7689,11 @@ int main(int argc, char** argv) {
     Shards S(model);
     Model M;
     Config& c = M.c;
-    const std::string a = "inkling2.";
+    // "inkling2_loop" (a looped Inkling 2 written by a newer converter): the same keys under its own prefix, except
+    // that block_count counts the layers (not the visits), the pattern is a layer's, and the loop is loop.start /
+    // loop.end / loop.count
+    const bool loop_arch = S.get("inkling2_loop.block_count") != nullptr;
+    const std::string a = loop_arch ? "inkling2_loop." : "inkling2.";
     // a key under PR #32187's name, else under llama.cpp master's; a value master writes a visit (an array of equal
     // values) read as one
     auto key = [&](const char* k1, const char* k2 = nullptr) -> double {
@@ -7576,19 +7734,28 @@ int main(int argc, char** argv) {
     c.up_cap = (float) key("mlp_up_softcap", "activation.situ_linear_beta");
     c.logit_cap = (float) key("final_logit_softcapping");
     // the loop (Inkling-2-Mini): block_count counts the layer visits, the core's layers once a pass
-    if (S.get(a + "num_loops")) c.n_pass = (int) key("num_loops");
+    if (loop_arch) {
+        if (S.get(a + "loop.count")) c.n_pass = (int) key("loop.count");
+        if (const auto* vy = S.get(a + "loop.varying"); vy && vy->u)
+            die("inkling2_loop: loop.varying (a pass's own message gates) is not read here");
+    } else if (S.get(a + "num_loops")) {
+        c.n_pass = (int) key("num_loops");
+    }
     if (c.n_pass > 1) {
-        c.core0 = (int) key("loop.core_start"), c.core1 = (int) key("loop.core_end"), c.rank = (int) key("loop.gate_rank");
+        c.core0 = (int) key(loop_arch ? "loop.start" : "loop.core_start");
+        c.core1 = (int) key(loop_arch ? "loop.end" : "loop.core_end");
+        c.rank = (int) key("loop.gate_rank");
         if (c.core0 <= 0 || c.core1 <= c.core0 || c.core0 % c.block || (c.core1 - c.core0) % c.block || c.rank <= 0)
             die("the looped core must start after the first block and span whole blocks");
     }
     const int n_core = c.core1 - c.core0;
-    c.n_layer = c.n_visit - (c.n_pass - 1) * n_core;
-    {   // the pattern is a visit's; a layer's is its first visit's (the same in every pass)
+    if (loop_arch) c.n_layer = c.n_visit, c.n_visit = c.n_layer + (c.n_pass - 1) * n_core;
+    else c.n_layer = c.n_visit - (c.n_pass - 1) * n_core;
+    {   // the pattern is a visit's (inkling2_loop: a layer's); a layer's is its first visit's (the same in every pass)
         const auto* sp = S.get(a + "attention.sliding_window_pattern");
-        if (!sp || (int) sp->items.size() != c.n_visit) die("sliding_window_pattern");
+        if (!sp || (int) sp->items.size() != (loop_arch ? c.n_layer : c.n_visit)) die("sliding_window_pattern");
         for (int l = 0; l < c.n_layer; ++l)
-            c.sliding.push_back(sp->items[l < c.core1 ? l : l + (c.n_pass - 1) * n_core].u != 0);
+            c.sliding.push_back(sp->items[loop_arch || l < c.core1 ? l : l + (c.n_pass - 1) * n_core].u != 0);
     }
     // (a row of an expert is whole blocks of its type: checked per tensor below; 64 covers NVFP4 and Q8_0)
     if (c.D != 128 || c.H % c.KV || c.C % 64 || c.F % 64) die("unexpected shapes");
@@ -8122,7 +8289,11 @@ int main(int argc, char** argv) {
     M.embd_norm = load_f32(S, "token_embd_norm.weight", C);   // (on GPU 0, where the embedding rows go)
     std::vector<float> lp_q, lp_kv;   // a looped core's message queries, [2 n_core][C] each
     std::vector<float> lp_all;
-    if (c.n_pass > 1) {
+    // inkling2_loop: a core layer's own blk.L.loop_msg_query [4][C] (q's, k's, v's, the MoE's: lp_query's order) and
+    // its gates as loop_{q,k,v,ffn}_ctrl_* (the same numbers as loop_{attn,k,v,mlp}_*)
+    const bool lp_per_layer = c.n_pass > 1 && !S.info("loop_res_query.weight") &&
+                              S.info("blk." + std::to_string(c.core0) + ".loop_msg_query.weight");
+    if (c.n_pass > 1 && !lp_per_layer) {
         lp_q = host_f32(S, "loop_res_query.weight", (size_t) 2 * n_core * C);
         lp_kv = host_f32(S, "loop_kv_res_query.weight", (size_t) 2 * n_core * C);
     }
@@ -8251,8 +8422,9 @@ int main(int argc, char** argv) {
         }
         if (c.n_pass > 1 && l >= c.core0 && l < c.core1) {   // the core: its later passes' message gates and queries
             static const char* mod[4] = {"attn", "k", "v", "mlp"};
+            static const char* mod_ctrl[4] = {"q_ctrl", "k_ctrl", "v_ctrl", "ffn_ctrl"};
             for (int m = 0; m < 4; ++m) {
-                const std::string p = b + "loop_" + mod[m] + "_";
+                const std::string p = b + "loop_" + (lp_per_layer ? mod_ctrl[m] : mod[m]) + "_";
                 {
                     const auto w = host_f32(S, p + "down.weight", (size_t) c.rank * 2 * C);
                     Ly.lp_down[m] = dev_f32(w), Ly.lp_down16[m] = dev_bf16_exact(w);
@@ -8269,10 +8441,14 @@ int main(int argc, char** argv) {
             // loop_res_query: rows 2 i (q's) and 2 i + 1 (the MoE's) of core layer i; loop_kv_res_query: k's and v's
             const size_t i = (size_t) (l - c.core0);
             std::vector<float> q(4 * C);
-            std::memcpy(q.data(), lp_q.data() + 2 * i * C, C * 4);
-            std::memcpy(q.data() + C, lp_kv.data() + 2 * i * C, C * 4);
-            std::memcpy(q.data() + 2 * C, lp_kv.data() + (2 * i + 1) * C, C * 4);
-            std::memcpy(q.data() + 3 * C, lp_q.data() + (2 * i + 1) * C, C * 4);
+            if (lp_per_layer) {
+                q = host_f32(S, b + "loop_msg_query.weight", 4 * C);
+            } else {
+                std::memcpy(q.data(), lp_q.data() + 2 * i * C, C * 4);
+                std::memcpy(q.data() + C, lp_kv.data() + 2 * i * C, C * 4);
+                std::memcpy(q.data() + 2 * C, lp_kv.data() + (2 * i + 1) * C, C * 4);
+                std::memcpy(q.data() + 3 * C, lp_q.data() + (2 * i + 1) * C, C * 4);
+            }
             Ly.lp_query = dev_f32(q);
             lp_all.insert(lp_all.end(), q.begin(), q.end());
             if (l == c.core1 - 1) M.lp_query_all = dev_f32(lp_all);
@@ -9312,43 +9488,67 @@ int main(int argc, char** argv) {
             }
         }
         int snap_next = 0;
-        auto snap_copy = [&](Snap& sn, bool save) {
+        // a conversation's state at pos besides the full visits' rows, saved or put back: every conv's history (h:
+        // [visit * 4 + conv], device or host) and the window visits' last rows (hk / hv [visit], host, the oldest first)
+        auto state_copy = [&](int pos, float* const* h, uint8_t* const* hk_, uint8_t* const* hv_, bool save) {
             const size_t cc[4] = {KD, KD, C, C};
-            const cudaMemcpyKind kv_dir = save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
             const size_t row_b = (size_t) KD * kv_elem_b;
             for (size_t l = 0; l < M.V.size(); ++l) {   // (l: a visit)
                 Layer& Ly = bind_visit(M, (int) l);
                 use_dev(Ly.dev);
                 float* hs[4] = {Ly.h_k, Ly.h_v, Ly.h_attn, Ly.h_mlp};
                 for (int i = 0; i < 4; ++i) {
-                    float* sv = sn.h[l * 4 + i];
-                    CU(cudaMemcpyAsync(save ? sv : hs[i], save ? hs[i] : sv, 3 * cc[i] * 4, cudaMemcpyDeviceToDevice, g_s));
+                    float* sv = h[l * 4 + i];
+                    CU(cudaMemcpyAsync(save ? sv : hs[i], save ? hs[i] : sv, 3 * cc[i] * 4, cudaMemcpyDefault, g_s));
                 }
-                if (sn.pos > 0 && Ly.sliding && Ly.kv_cap < ctx) {
-                    const int w = std::min(sn.pos, c.window);
-                    const int k_start = sn.pos - w;
+                if (pos > 0 && Ly.sliding && Ly.kv_cap < ctx) {
+                    const int w = std::min(pos, c.window);
+                    const int k_start = pos - w;
                     const int s0 = k_start % Ly.kv_cap;
                     const int n1 = std::min(w, Ly.kv_cap - s0);
                     const int n2 = w - n1;
                     uint8_t* dk = g_kv_fp8 ? Ly.kc8 : (uint8_t*) Ly.kc;
                     uint8_t* dv = g_kv_fp8 ? Ly.vc8 : (uint8_t*) Ly.vc;
-                    uint8_t* hk = sn.kv_k[l].data();
-                    uint8_t* hv = sn.kv_v[l].data();
+                    uint8_t* hk = hk_[l];
+                    uint8_t* hv = hv_[l];
                     CU(cudaMemcpyAsync(save ? hk : dk + (size_t) s0 * row_b, save ? dk + (size_t) s0 * row_b : hk,
-                                       (size_t) n1 * row_b, kv_dir, g_s));
+                                       (size_t) n1 * row_b, cudaMemcpyDefault, g_s));
                     CU(cudaMemcpyAsync(save ? hv : dv + (size_t) s0 * row_b, save ? dv + (size_t) s0 * row_b : hv,
-                                       (size_t) n1 * row_b, kv_dir, g_s));
+                                       (size_t) n1 * row_b, cudaMemcpyDefault, g_s));
                     if (n2 > 0) {
                         CU(cudaMemcpyAsync(save ? hk + (size_t) n1 * row_b : dk,
-                                           save ? dk : hk + (size_t) n1 * row_b, (size_t) n2 * row_b, kv_dir, g_s));
+                                           save ? dk : hk + (size_t) n1 * row_b, (size_t) n2 * row_b, cudaMemcpyDefault, g_s));
                         CU(cudaMemcpyAsync(save ? hv + (size_t) n1 * row_b : dv,
-                                           save ? dv : hv + (size_t) n1 * row_b, (size_t) n2 * row_b, kv_dir, g_s));
+                                           save ? dv : hv + (size_t) n1 * row_b, (size_t) n2 * row_b, cudaMemcpyDefault, g_s));
                     }
                 }
             }
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
         };
+        auto snap_copy = [&](Snap& sn, bool save) {
+            std::vector<uint8_t*> hk(M.V.size()), hv(M.V.size());
+            for (size_t l = 0; l < M.V.size(); ++l) hk[l] = sn.kv_k[l].data(), hv[l] = sn.kv_v[l].data();
+            state_copy(sn.pos, sn.h.data(), hk.data(), hv.data(), save);
+        };
+        // A snapshot in the middle of a prompt, every 2048 tokens of its last 12K: a request that differs from the
+        // conversation only near its end (a retry, a /btw, the same step with another tail) goes back to the nearest
+        // one and not to the start, and a prompt cancelled half way is kept up to the last one. (A prompt read cold
+        // left only the point of its end: whatever came after that differed before it, and every row was read again.)
+        int mark_last = 0;
+        size_t pp_done = 0;   // (the tokens of the prompt in the model's state: every pass that finished)
+        auto snap_mark = [&](int pos, int total) {
+            if (pos >= total || total - pos > 12288 || pos - mark_last < 2048) return;
+            Snap& sn = snaps[snap_next];
+            snap_next = (snap_next + 1) % (int) snaps.size();
+            sn.pos = pos;
+            snap_copy(sn, true);
+            mark_last = pos;
+        };
+        // IK2_PARK: the parked conversation the one in the model came from (-1: none), and the lowest position
+        // written since it was copied out or back (its rows below are still the parked copy's)
+        int park_cur = -1, park_dirty = 0;
         auto reset = [&]() {
+            park_cur = -1;
             for (auto& sn : snaps) sn.pos = -1;
             for (int vis = 0; vis < (int) M.V.size(); ++vis) {
                 Layer& Ly = bind_visit(M, vis);
@@ -9380,6 +9580,13 @@ int main(int argc, char** argv) {
             return v;
         };
         std::signal(SIGUSR1, on_usr1);
+        if (const char* k = getenv("IK2_PARK_KEEP"); k && std::atof(k) != 0 && getenv("IK2_PARK_DISK")) {
+            // IK2_PARK_KEEP: the conversations are written out at QUIT - the SIGTERM a stop sends the server's process
+            // group (the orchestrator's) must not end the engine before the server's QUIT does
+            std::signal(SIGTERM, SIG_IGN);
+            std::signal(SIGINT, SIG_IGN);
+            std::signal(SIGHUP, SIG_IGN);
+        }
         // Maya's protocol (serve/server.py's StrataEngine): "GEN <max_new> [key=value ...] <ids>" in; "PP ..." per
         // prompt pass, "T <id>" per token and "DONE <generated> <prompt> <prompt_ms> <decode_ms> <stop|length|cancel>
         // 0 0 <reused>" out; "STOP" mid-request ends it at the next token (or between the prompt's passes), "QUIT"
@@ -9543,6 +9750,8 @@ int main(int argc, char** argv) {
             use_dev(0);
             if (abl::loaded)   // (--ablate: GEN ablate=0|1 turns its projection off / on for a request)
                 std::printf("INFO ablate=1 ablate_default=%d\n", abl::dflt ? 1 : 0);
+            if (const char* pk = getenv("IK2_PARK"); pk && *pk && std::atof(pk) != 0 && g_par <= 1)
+                std::printf("INFO park_conv=1\n");   // (IK2_PARK: GEN conv=<n> sub=0|1, the client's session)
             // (the split's GPU 1 was made current above without use_dev: back to GPU 0 - else the first request's
             //  launches met GPU 1's context, "invalid resource handle": two GPUs through the server since v1.1.74)
             if (g_two.on) CU(cudaSetDevice(0));
@@ -10005,16 +10214,742 @@ int main(int argc, char** argv) {
         sctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         sctl.use_model = drafter != nullptr, sctl.use_lookup = g_lookup;
         static maya::spec::SuffixDrafter lk;   // (the prompt lookup: a request's tokens so far)
+
+        // IK2_PARK=1: conversations parked in pinned RAM - an agent and its subagents taking turns on one engine.  A
+        // request that does not reach the latest prompt of the conversation in the model first copies that one out:
+        // its full visits' rows (those written since its last copy only), two points' convs and window rows (its end,
+        // and its latest prompt's end - where its next turn goes back to), the drafter's context, its tokens and last
+        // logits.  Then a parked conversation whose point the request reaches IK2_PARK_WIN (2048) positions past what
+        // the model holds of it is copied back to that point, instead of its prompt run again.  The same bytes go out
+        // and back, so the answers are those of a run without the other conversation in between.  IK2_PARK_N (2)
+        // conversations at most, the least recently used given up first; IK2_PARK_GB (8) of pinned RAM at most, taken
+        // as needed and kept, never past leaving IK2_PARK_FREE_GB (5) of the system's RAM available; IK2_PARK_MIN (4096)
+        // the shortest conversation copied out.  IK2_PARK_LEND=0: KV lending may use a parked conversation's rows (it
+        // gives those experts back when the conversation returns).  The whole cache in VRAM on one GPU or the offload
+        // path's two - not --parallel, KV streaming or tensor parallel.  IK2_PARK_DISK=dir: when the pinned RAM falls
+        // short, the oldest conversation parked in it (an agent's, its subagents being newer) moves its rows to a
+        // file in dir and stays there for good - the copy out after that writes the rows new since the last only,
+        // the points and the drafter's state staying in pinned RAM; an agent and a subagent both at the whole
+        // context so; the file sparse, unlinked as made (gone when the engine ends), 20 GiB of that disk always left
+        // free.  (A drafter whose context is a ring shorter
+        // than the conversation - IK2_DRAFT_CTX, the offload plan's 60K - keeps its last positions only; one that went
+        // back before coming out can lack a few of them coming back: its drafts read stale rows there, as they do
+        // without parking, and the model's own tokens check every draft.)
+        auto envd = [](const char* k, double d) {
+            const char* v = getenv(k);
+            return v && *v ? std::atof(v) : d;
+        };
+        const bool park_on = envd("IK2_PARK", 0) != 0 && g_par <= 1 && !g_kv_streaming && !g_tp && g_kv_swing < 0 &&
+                             std::none_of(M.V.begin(), M.V.end(), [](const Visit& v) { return v.kv_host; });
+        const int park_n = std::max(1, (int) envd("IK2_PARK_N", 2));
+        const size_t park_cap = (size_t) (envd("IK2_PARK_GB", 8) * 1073741824.0);
+        const size_t park_floor = (size_t) (envd("IK2_PARK_FREE_GB", 5) * 1073741824.0);
+        const int park_min = (int) envd("IK2_PARK_MIN", 4096);
+        const int park_win = (int) envd("IK2_PARK_WIN", 2048);
+        const bool park_lend = envd("IK2_PARK_LEND", 1) != 0;
+        const std::string park_dir = getenv("IK2_PARK_DISK") ? getenv("IK2_PARK_DISK") : "";
+        // IK2_PARK_KEEP=1 (with IK2_PARK_DISK): the conversations outlive the engine - at QUIT (or the end of its
+        // input) the one in the model and the parked ones go to named files in that folder with their tokens and
+        // points (conv-XXXXXX.kv + .meta), and the next engine with the same setup (fp: model, overlay, drafter, KV
+        // type, context, layout, binary) takes them back as parked conversations on the disk: an agent's
+        // conversation unloaded for another model's turn comes back with a copy (~3 s at 112K), not a prefill.
+        // GEN conv=<n> sub=0|1 (the server's, from opencode's x-opencode-session-id / x-opencode-parent-session-id;
+        // INFO park_conv=1 says the engine takes them): a request of a session that does not reach that session's
+        // conversation (a compaction, a revert) gives the conversation up - the one in the model is not copied out
+        // and a parked one is dropped - so a dead one costs neither pinned RAM nor the disk; sub=1 (a subagent's)
+        // stays in pinned RAM only (never IK2_PARK_DISK) and is the first given up, for a slot or for the room, and
+        // never pushes out another's.  A request without conv= parks as before
+        const bool park_keep_want = envd("IK2_PARK_KEEP", 0) != 0;
+        constexpr int kParkChunk = 4096;   // (positions a pinned chunk holds, every buffer's rows of them)
+        struct ParkBuf {
+            int dev;
+            uint8_t* base;
+            size_t rb;   // a position's bytes
+            int cap;     // its rows (position p at row p % cap)
+            size_t off;  // its place in a chunk
+        };
+        struct ParkPoint {
+            int pos = -1;
+            std::vector<float*> h;          // [visit * 4 + conv] (host)
+            std::vector<uint8_t*> wk, wv;   // [visit] the window visits' last rows (host; others null)
+        };
+        struct Parked {
+            bool used = false;
+            uint64_t stamp = 0;              // (the least recently used goes first)
+            std::vector<int> hist;
+            std::vector<uint64_t> sig;
+            std::vector<float> last;
+            bool abl = false;
+            int n_host = 0;                  // its chunks hold rows [0, n_host) of it
+            std::vector<uint8_t*> chunks;    // pinned: kParkChunk positions each (none while it is on the disk)
+            uint8_t* fixed = nullptr;        // pinned: the points' convs and window rows, the drafter's window state
+            ParkPoint pt[3];                 // its end; its latest prompt's end; the mark before that one (>= 256 back)
+            uint8_t* dwin = nullptr;
+            uint64_t born = 0;               // (the conversation's first copy out: the oldest goes to the disk)
+            bool disk = false;               // its chunks in its file instead (IK2_PARK_DISK), dchunks of them
+            size_t dchunks = 0;
+            int fd = -1;                     // its file (kept from conversation to conversation)
+            std::string path;                // (IK2_PARK_KEEP: the file's name)
+            uint64_t conv = 0;               // (GEN conv=: the client's session it belongs to, 0 unknown)
+            bool sub = false;                // (GEN sub=1: a subagent's - pinned RAM only, the first given up)
+            int ins = 0, outs = 0;           // (PARK's figures: its copies back and out and their time, its rows
+            double in_ms = 0, out_ms = 0;    //  written to the disk, the positions its copies back did not read
+            uint64_t wr_b = 0, saved = 0;    //  again, its last use - since it came into the slot)
+            double t_used = 0;
+        };
+        std::vector<ParkBuf> park_bufs;
+        std::vector<std::pair<void*, size_t>> park_dwin;   // the drafter's window state
+        size_t park_chunk_b = 0, park_h_b = 0, park_win_b = 0, park_dwin_b = 0, park_fixed_b = 0, park_total = 0;
+        std::vector<Parked> parked(park_on ? park_n : 0);
+        std::vector<uint8_t*> park_free;   // (chunks of a conversation given up, kept for the next)
+        uint64_t park_clock = 0;
+        uint64_t cur_conv = 0;   // (GEN conv= / sub=: the tags of the conversation in the model)
+        bool cur_sub = false;
+        struct {                 // (PARK's totals since the engine started, given-up conversations' included)
+            uint64_t ins = 0, outs = 0, wr_b = 0, saved = 0, drops = 0, evicts = 0, noroom = 0;
+            double in_ms = 0, out_ms = 0;
+        } park_tot;
+        const size_t park_row_b = (size_t) KD * kv_elem_b;
+        if (park_on) {
+            for (size_t l = 0; l < M.V.size(); ++l) {
+                const Visit& Vi = M.V[l];
+                const Layer& Ly = M.L[Vi.l];
+                if (Ly.sliding && Vi.kv_cap < ctx) {
+                    park_win_b += 2 * (size_t) c.window * park_row_b;
+                    continue;
+                }
+                uint8_t* k = g_kv_fp8 ? Vi.kc8 : (uint8_t*) Vi.kc;
+                uint8_t* v = g_kv_fp8 ? Vi.vc8 : (uint8_t*) Vi.vc;
+                park_bufs.push_back({Ly.dev, k, park_row_b, Vi.kv_cap, 0});
+                park_bufs.push_back({Ly.dev, v, park_row_b, Vi.kv_cap, 0});
+            }
+            if (drafter) {
+                uint8_t *k = nullptr, *v = nullptr;
+                size_t rb = 0;
+                int cap = 0;
+                ik2::draft::context_cache(drafter, &k, &v, &rb, &cap);
+                if (k) park_bufs.push_back({0, k, rb, cap, 0}), park_bufs.push_back({0, v, rb, cap, 0});
+                ik2::draft::window_state(drafter, park_dwin);
+                for (auto& w : park_dwin) park_dwin_b += w.second;
+            }
+            for (auto& B : park_bufs) B.off = park_chunk_b, park_chunk_b += (size_t) kParkChunk * B.rb;
+            park_h_b = M.V.size() * 3 * (2 * (size_t) KD + 2 * (size_t) C) * 4;
+            park_fixed_b = 3 * (park_h_b + park_win_b) + park_dwin_b;
+            park_note("on - %d conversations at most, %.1f GiB of pinned RAM at most (%.0f KiB a position, %.0f MiB "
+                      "each), leaving %.1f GiB available%s%s", park_n, park_cap / 1073741824.0,
+                      park_chunk_b / (double) kParkChunk / 1024.0, park_fixed_b / 1048576.0, park_floor / 1073741824.0,
+                      park_dir.empty() ? "" : "; the rest on the disk in ", park_dir.c_str());
+        }
+        const size_t park_file_b = (size_t) ((ctx + kParkChunk - 1) / kParkChunk) * park_chunk_b;
+        // IK2_PARK_DISK: O_DIRECT's steps (every row a multiple of 512 bytes), through 64 MiB of pinned staging
+        constexpr size_t kParkStage = (size_t) 64 << 20;
+        bool park_disk_ok = park_on && !park_dir.empty();
+        for (const ParkBuf& B : park_bufs) park_disk_ok = park_disk_ok && B.rb % 512 == 0 && B.rb <= kParkStage;
+        if (park_on && !park_dir.empty() && !park_disk_ok) park_note("IK2_PARK_DISK off: rows not on 512-byte steps");
+        const bool park_keep = park_keep_want && park_disk_ok;
+        if (park_on && park_keep_want && !park_keep) park_note("IK2_PARK_KEEP off: it needs IK2_PARK_DISK");
+        const size_t park_fixed_pad = (park_fixed_b + 4095) & ~(size_t) 4095;   // (the fixed block on O_DIRECT's steps)
+        const size_t park_fixed_alloc = park_keep ? park_fixed_pad : park_fixed_b;
+        uint64_t park_fp = 0;   // (IK2_PARK_KEEP: what a kept conversation must have been made with)
+        if (park_keep) {
+            std::string fs = "ik2 park keep v1|ctx " + std::to_string(ctx) + " win " + std::to_string(c.window) +
+                             " visits " + std::to_string(M.V.size()) + " kv " + std::to_string(kv_elem_b) + "|";
+            for (const ParkBuf& B : park_bufs)
+                fs += std::to_string(B.dev) + ":" + std::to_string(B.rb) + ":" + std::to_string(B.cap) + " ";
+            for (const auto& w : park_dwin) fs += "w" + std::to_string(w.second) + " ";
+            fs += "|h " + std::to_string(park_h_b) + " win " + std::to_string(park_win_b) + " chunk " +
+                  std::to_string(park_chunk_b) + " fixed " + std::to_string(park_fixed_b);
+            fs += "|model " + model + " " + park_file_id(model);
+            if (const char* ov = getenv("IK2_OVERLAY")) fs += "|overlay " + std::string(ov) + " " + park_file_id(ov);
+            fs += "|drafter " + (drafter ? draft_path + " " + park_file_id(draft_path) : std::string("none"));
+            if (const char* dv = getenv("IK2_DRAFT_VOCAB")) fs += "|vocab " + std::string(dv) + " " + park_file_id(dv);
+            fs += "|ablate " + abl::path + " " + std::to_string(abl::layer) + " " + std::to_string(abl::want_scale);
+            fs += std::string("|path ") + (g_fast ? "resident" : g_off ? "offload" : "cache");
+            fs += "|engine " + park_file_id("/proc/self/exe");
+            park_fp = park_fnv(fs);
+        }
+        uint8_t* park_stage = nullptr;
+        // pinned RAM (free chunks given back to the system first when they stand in the way)
+        auto park_alloc = [&](size_t b) -> uint8_t* {
+            auto fits = [&]() {
+                const size_t av = host_ram_avail();
+                return park_total + b <= park_cap && (av == 0 || av >= b + park_floor);
+            };
+            while (!fits() && !park_free.empty()) {
+                CU(cudaFreeHost(park_free.back()));
+                park_free.pop_back();
+                park_total -= park_chunk_b;
+            }
+            if (!fits()) return nullptr;
+            void* p = nullptr;
+            if (cudaHostAlloc(&p, b, cudaHostAllocPortable) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return nullptr;
+            }
+            park_total += b;
+            return (uint8_t*) p;
+        };
+        auto park_layout = [&](Parked& P) {   // (the points and the drafter's window state in the fixed block)
+            const size_t cc[4] = {KD, KD, C, C};
+            uint8_t* q = P.fixed;
+            for (auto& pt : P.pt) {
+                pt.h.assign(M.V.size() * 4, nullptr);
+                pt.wk.assign(M.V.size(), nullptr);
+                pt.wv.assign(M.V.size(), nullptr);
+                for (size_t l = 0; l < M.V.size(); ++l)
+                    for (int i = 0; i < 4; ++i) pt.h[l * 4 + i] = (float*) q, q += 3 * cc[i] * 4;
+                for (size_t l = 0; l < M.V.size(); ++l) {
+                    const Visit& Vi = M.V[l];
+                    if (!(M.L[Vi.l].sliding && Vi.kv_cap < ctx)) continue;
+                    pt.wk[l] = q, q += (size_t) c.window * park_row_b;
+                    pt.wv[l] = q, q += (size_t) c.window * park_row_b;
+                }
+            }
+            P.dwin = q;
+        };
+        auto park_lend_set = [&]() {
+            g_lend_keep = 0;
+            if (park_lend)
+                for (const auto& P : parked)
+                    if (P.used) g_lend_keep = std::max(g_lend_keep, (int) P.hist.size());
+        };
+        // a disk slot's chunks set to need: those past it given back (their blocks), new ones' blocks taken first;
+        // false: the disk has no room
+        auto park_disk_size = [&](Parked& P, size_t need) -> bool {
+            const size_t have = P.dchunks;
+            if (need < have) park_file_punch(P.fd, need * park_chunk_b, (have - need) * park_chunk_b);
+            else if (need > have && !park_file_alloc(P.fd, have * park_chunk_b, (need - have) * park_chunk_b))
+                return false;
+            P.dchunks = need;
+            return true;
+        };
+        // slot v's rows to its file straight from its pinned chunks, those to the free list (the copy out after
+        // that writes the new rows only); false: no file, no room on the disk, or a write failed
+        auto park_to_disk = [&](int v) -> bool {
+            Parked& P = parked[v];
+            if (!park_disk_ok) return false;
+            if (P.fd < 0 && (P.fd = park_file_open(park_dir, park_file_b + (park_keep ? park_fixed_pad : 0),
+                                                   park_keep ? &P.path : nullptr)) < 0) {
+                park_note("cannot make a file in %s", park_dir.c_str());
+                return false;
+            }
+            const double t0 = now();
+            if (!park_disk_size(P, P.chunks.size())) {
+                park_note("no room on the disk for a conversation of %d positions", P.n_host);
+                return false;
+            }
+            size_t wrote = 0;
+            bool ok = true;
+            for (int ci = 0; ok && ci * kParkChunk < P.n_host; ++ci)   // (the file's order; a ring's last cap only)
+                for (const ParkBuf& B : park_bufs) {
+                    const int lo = std::max({0, P.n_host - B.cap, ci * kParkChunk});
+                    const int hi = std::min(P.n_host, (ci + 1) * kParkChunk);
+                    if (lo >= hi) continue;
+                    const size_t o = B.off + (size_t) (lo - ci * kParkChunk) * B.rb, len = (size_t) (hi - lo) * B.rb;
+                    ok = ok && park_file_io(P.fd, P.chunks[ci] + o, len, (size_t) ci * park_chunk_b + o, true);
+                    wrote += len;
+                }
+            if (!ok) {
+                park_disk_size(P, 0);
+                park_note("a write to %s failed: the conversation stays in pinned RAM", park_dir.c_str());
+                return false;
+            }
+            for (uint8_t* ch : P.chunks) park_free.push_back(ch);
+            P.chunks.clear();
+            P.disk = true;
+            P.wr_b += wrote, park_tot.wr_b += wrote;
+            park_note("a parked conversation of %d positions to the disk: %.2f GiB written in %.0f ms", P.n_host,
+                      wrote / 1073741824.0, (now() - t0) * 1e3);
+            return true;
+        };
+        auto park_drop = [&](int si) {   // (its chunks to the free list; its fixed block stays the slot's)
+            Parked& P = parked[si];
+            if (P.disk) park_disk_size(P, 0), P.disk = false;   // (its file kept, empty)
+            for (uint8_t* ch : P.chunks) park_free.push_back(ch);
+            P.chunks.clear();
+            P.used = false, P.n_host = 0;
+            P.conv = 0, P.sub = false;
+            P.ins = P.outs = 0, P.in_ms = P.out_ms = 0, P.wr_b = P.saved = 0, P.t_used = 0;
+            P.hist.clear(), P.sig.clear(), P.last.clear();
+            P.pt[0].pos = P.pt[1].pos = P.pt[2].pos = -1;
+            if (park_cur == si) park_cur = -1;
+            park_lend_set();
+        };
+        // room for slot si to hold n positions: free chunks, new ones, then the least recently used other slots'
+        // (never keep's).  GEN sub=1's (a subagent's): another subagent's RAM given up first when it must be; a
+        // subagent's conversation that does not fit in pinned RAM goes to the disk (01/12: kept in RAM only, it was lost
+        // at every step and read again whole), and it never pushes out a conversation that is not a subagent's
+        auto park_room = [&](int si, int n, int keep) -> bool {
+            Parked& P = parked[si];
+            auto evict = [&](bool subs_only) {
+                int v = -1;
+                for (int i = 0; i < (int) parked.size(); ++i) {
+                    const Parked& Q = parked[i];
+                    if (i == si || i == keep || !Q.used || (subs_only && (!Q.sub || Q.disk))) continue;
+                    if (v < 0 || (Q.sub != parked[v].sub ? Q.sub : Q.stamp < parked[v].stamp)) v = i;
+                }
+                if (v < 0) return false;
+                park_note("gave up a parked %s of %zu positions (for the room)",
+                          parked[v].sub ? "subagent's conversation" : "conversation", parked[v].hist.size());
+                park_drop(v);
+                park_tot.evicts++;
+                return true;
+            };
+            // IK2_PARK_DISK: the oldest conversation in pinned RAM to the disk, si's own included (one not parked
+            // yet the newest of all)
+            auto demote = [&]() {
+                int v = -1;
+                auto age = [&](int i) { return i == si && !parked[i].used ? UINT64_MAX : parked[i].born; };
+                for (int i = 0; i < (int) parked.size(); ++i)
+                    if (!parked[i].disk && !parked[i].sub && (parked[i].used || i == si) && (v < 0 || age(i) < age(v)))
+                        v = i;
+                return v >= 0 && park_to_disk(v);
+            };
+            // A subagent's conversation that does not fit in pinned RAM goes to the disk (its own slot, only its first
+            // copy costs the whole conversation; after that the rows written are the new ones); losing it cost a full
+            // read of 25-35K positions at every one of its steps (measured 01/12). Another subagent's RAM comes next.
+            auto make_room = [&]() {
+                if (P.sub) return (!P.disk && park_to_disk(si)) || evict(true);
+                return evict(true) || demote() || evict(false);
+            };
+            while (!P.fixed) {
+                P.fixed = park_alloc(park_fixed_alloc);
+                if (P.fixed) park_layout(P);
+                else if (!make_room()) return false;
+            }
+            const size_t need = ((size_t) n + kParkChunk - 1) / kParkChunk;
+            while (!P.disk && P.chunks.size() < need) {
+                uint8_t* ch = nullptr;
+                if (!park_free.empty()) ch = park_free.back(), park_free.pop_back();
+                else ch = park_alloc(park_chunk_b);
+                if (ch) P.chunks.push_back(ch);
+                else if (!make_room()) return false;
+            }
+            return !P.disk || park_disk_size(P, need);
+        };
+        // rows [p0, p1) of every buffer, to slot P's chunks or back (a ring: its last cap positions)
+        // (a disk slot's: through the staging buffer, in the file's order; false: a read or write failed)
+        auto park_rows_disk = [&](Parked& P, int p0, int p1, bool save) -> bool {
+            if (!park_stage && cudaHostAlloc((void**) &park_stage, kParkStage, cudaHostAllocPortable) != cudaSuccess) {
+                (void) cudaGetLastError();
+                park_stage = nullptr;
+                return false;
+            }
+            struct Seg {
+                size_t fo, so, len;
+            };
+            std::vector<Seg> segs;
+            size_t used = 0;
+            bool ok = true;
+            auto flush = [&]() {   // (saving: the copies from the GPUs done, then written; loading: theirs done)
+                for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
+                if (save)
+                    for (const Seg& g : segs) ok = ok && park_file_io(P.fd, park_stage + g.so, g.len, g.fo, true);
+                segs.clear(), used = 0;
+            };
+            for (int ci = p0 / kParkChunk; ok && ci * kParkChunk < p1; ++ci)
+                for (const ParkBuf& B : park_bufs) {
+                    const int lo = std::max({p0, p1 - B.cap, ci * kParkChunk});
+                    const int hi = std::min(p1, (ci + 1) * kParkChunk);
+                    use_dev(B.dev);
+                    for (int p = lo; ok && p < hi;) {
+                        const int r = p % B.cap;
+                        const int n = std::min({hi - p, B.cap - r, (int) (kParkStage / B.rb)});
+                        const size_t len = (size_t) n * B.rb;
+                        if (used + len > kParkStage) flush(), use_dev(B.dev);
+                        const size_t fo = (size_t) ci * park_chunk_b + B.off + (size_t) (p - ci * kParkChunk) * B.rb;
+                        uint8_t* d = B.base + (size_t) r * B.rb;
+                        if (save) {
+                            CU(cudaMemcpyAsync(park_stage + used, d, len, cudaMemcpyDefault, g_s));
+                        } else {
+                            ok = ok && park_file_io(P.fd, park_stage + used, len, fo, false);
+                            if (ok) CU(cudaMemcpyAsync(d, park_stage + used, len, cudaMemcpyDefault, g_s));
+                        }
+                        segs.push_back({fo, used, len});
+                        used += len, p += n;
+                    }
+                }
+            flush();
+            return ok;
+        };
+        auto park_rows = [&](Parked& P, int p0, int p1, bool save) -> bool {
+            if (P.disk) return park_rows_disk(P, p0, p1, save);
+            for (const ParkBuf& B : park_bufs) {
+                use_dev(B.dev);
+                for (int p = std::max(p0, p1 - B.cap); p < p1;) {
+                    const int ci = p / kParkChunk, r = p % B.cap;
+                    const int n = std::min({p1 - p, (ci + 1) * kParkChunk - p, B.cap - r});
+                    uint8_t* h = P.chunks[ci] + B.off + (size_t) (p - ci * kParkChunk) * B.rb;
+                    uint8_t* d = B.base + (size_t) r * B.rb;
+                    CU(cudaMemcpyAsync(save ? h : d, save ? d : h, (size_t) n * B.rb, cudaMemcpyDefault, g_s));
+                    p += n;
+                }
+            }
+            for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
+            return true;
+        };
+        auto park_dwin_copy = [&](Parked& P, bool save) {   // (the drafter's: GPU 0, its stream)
+            use_dev(0);
+            uint8_t* q = P.dwin;
+            for (auto& w : park_dwin) {
+                CU(cudaMemcpyAsync(save ? q : (uint8_t*) w.first, save ? (const uint8_t*) w.first : q, w.second,
+                                   cudaMemcpyDefault, g_s));
+                q += w.second;
+            }
+            CU(cudaStreamSynchronize(g_s));
+        };
+        // the conversation in the model copied out (keep: a slot not given up for the room); false: no room
+        auto park_out = [&](int keep) -> bool {
+            const double t0 = now();
+            const int n = (int) hist.size();
+            int si = park_cur;
+            if (si < 0) {
+                for (int i = 0; i < (int) parked.size() && si < 0; ++i)
+                    if (!parked[i].used) si = i;
+                if (si < 0) {   // (a subagent's first - GEN sub=1 - then the least recently used)
+                    for (int i = 0; i < (int) parked.size(); ++i)
+                        if (i != keep && (si < 0 || (parked[i].sub != parked[si].sub ? parked[i].sub
+                                                                                      : parked[i].stamp < parked[si].stamp)))
+                            si = i;
+                    if (si < 0) return false;
+                    if (cur_sub && !parked[si].sub) return false;   // (a subagent's does not push out an agent's)
+                    park_note("gave up a parked %s of %zu positions (the least recently used)",
+                              parked[si].sub ? "subagent's conversation" : "conversation", parked[si].hist.size());
+                    park_drop(si);
+                    park_tot.evicts++;
+                }
+            }
+            Parked& P = parked[si];
+            P.conv = cur_conv, P.sub = cur_sub;   // (park_room: a subagent's stays in pinned RAM)
+            const bool same = si == park_cur;   // (the conversation it holds: its rows below park_dirty kept)
+            const int d0 = same ? std::min(park_dirty, P.n_host) : 0;
+            if (!same) P.n_host = 0;   // (no rows of this one there: a move to the disk copies none)
+            if (!park_room(si, n, keep)) return false;
+            if (!park_rows(P, d0, n, true)) {
+                park_note("a write to %s failed: a conversation of %d positions given up", park_dir.c_str(), n);
+                park_drop(si);
+                return false;
+            }
+            P.pt[0].pos = n;
+            state_copy(n, P.pt[0].h.data(), P.pt[0].wk.data(), P.pt[0].wv.data(), true);
+            int top = -1;   // (its latest prompt's end: the ring's latest snapshot)
+            for (int i = 0; i < (int) snaps.size(); ++i)
+                if (snaps[i].pos >= 0 && snaps[i].pos < n && (top < 0 || snaps[i].pos > snaps[top].pos)) top = i;
+            P.pt[1].pos = -1;
+            if (top >= 0) {
+                const Snap& sn = snaps[top];
+                const size_t cc[4] = {KD, KD, C, C};
+                for (size_t l = 0; l < M.V.size(); ++l) {
+                    for (int i = 0; i < 4; ++i)
+                        CU(cudaMemcpy(P.pt[1].h[l * 4 + i], sn.h[l * 4 + i], 3 * cc[i] * 4, cudaMemcpyDefault));
+                    if (P.pt[1].wk[l]) {
+                        std::memcpy(P.pt[1].wk[l], sn.kv_k[l].data(), sn.kv_k[l].size());
+                        std::memcpy(P.pt[1].wv[l], sn.kv_v[l].data(), sn.kv_v[l].size());
+                    }
+                }
+                P.pt[1].pos = sn.pos;
+            }
+            P.pt[2].pos = -1;
+            if (top >= 0) {   // (the mark before it, at least 256 tokens back: a request that differs from the
+                              //  conversation only near its latest prompt's end goes on from here, not from the start)
+                int t2 = -1;
+                for (int i = 0; i < (int) snaps.size(); ++i)
+                    if (snaps[i].pos >= 0 && snaps[i].pos <= snaps[top].pos - 256 && (t2 < 0 || snaps[i].pos > snaps[t2].pos))
+                        t2 = i;
+                if (t2 >= 0) {
+                    const Snap& sn = snaps[t2];
+                    const size_t cc[4] = {KD, KD, C, C};
+                    for (size_t l = 0; l < M.V.size(); ++l) {
+                        for (int i = 0; i < 4; ++i)
+                            CU(cudaMemcpy(P.pt[2].h[l * 4 + i], sn.h[l * 4 + i], 3 * cc[i] * 4, cudaMemcpyDefault));
+                        if (P.pt[2].wk[l]) {
+                            std::memcpy(P.pt[2].wk[l], sn.kv_k[l].data(), sn.kv_k[l].size());
+                            std::memcpy(P.pt[2].wv[l], sn.kv_v[l].data(), sn.kv_v[l].size());
+                        }
+                    }
+                    P.pt[2].pos = sn.pos;
+                }
+            }
+            if (drafter) park_dwin_copy(P, true);
+            const size_t need = ((size_t) n + kParkChunk - 1) / kParkChunk;   // (a shorter one than it held: the rest freed)
+            if (P.disk && P.dchunks > need) park_disk_size(P, need);
+            while (P.chunks.size() > need) park_free.push_back(P.chunks.back()), P.chunks.pop_back();
+            P.hist = hist, P.sig = hist_sig, P.last = last;
+            P.abl = abl::loaded && abl::on[g_slot_cur];
+            P.n_host = n, P.used = true, P.stamp = ++park_clock;
+            if (!same) P.born = P.stamp;
+            park_cur = si, park_dirty = n;
+            park_lend_set();
+            {
+                const double dt = (now() - t0) * 1e3;
+                const uint64_t wb = P.disk ? (uint64_t) (n - d0) * park_chunk_b / kParkChunk : 0;
+                P.outs++, P.out_ms += dt, P.wr_b += wb, P.t_used = now();
+                park_tot.outs++, park_tot.out_ms += dt, park_tot.wr_b += wb;
+            }
+            if (P.disk)
+                park_note("out %d positions (rows from %d) to the disk in %.0f ms, %.0f MiB written, %.2f GiB pinned",
+                          n, d0, (now() - t0) * 1e3, (double) (n - d0) * park_chunk_b / kParkChunk / 1048576.0,
+                          park_total / 1073741824.0);
+            else
+                park_note("out %d positions (rows from %d) in %.0f ms, %.2f GiB pinned", n, d0, (now() - t0) * 1e3,
+                          park_total / 1073741824.0);
+            return true;
+        };
+        // slot si copied back to its point at pos (its end, or its latest prompt's end)
+        auto park_in = [&](int si, int pos) {
+            const double t0 = now();
+            Parked& P = parked[si];
+            const bool end = pos == P.pt[0].pos;
+            const ParkPoint& pt = P.pt[end ? 0 : (pos == P.pt[1].pos ? 1 : 2)];
+            use_dev(0);
+            lend_back(M, pos + kLendRoom);   // (no expert lent in its rows)
+            if (!park_rows(P, 0, pos, false)) {   // (the model's state half overwritten: the request from the start)
+                park_note("a read from %s failed: a conversation of %d positions given up", park_dir.c_str(), pos);
+                park_drop(si);
+                reset();
+                return;
+            }
+            state_copy(pos, pt.h.data(), pt.wk.data(), pt.wv.data(), false);
+            if (drafter) park_dwin_copy(P, false);
+            hist.assign(P.hist.begin(), P.hist.begin() + pos);
+            hist_sig.assign(P.sig.begin(), P.sig.begin() + std::min(P.sig.size(), (size_t) pos));
+            if (end) last = P.last;
+            else last.clear();
+            if (abl::loaded) abl::on[g_slot_cur] = P.abl;
+            for (auto& sn : snaps) sn.pos = -1;   // (the other conversation's)
+            if (pos > 0) {   // (the point just put back is a point to go back to: a request of this conversation that
+                             //  differs from it only after it - a retry, a /btw, a repeat with another tail - is
+                             //  run from here and not from the start)
+                Snap& sn = snaps[snap_next];
+                snap_next = (snap_next + 1) % (int) snaps.size();
+                sn.pos = pos;
+                snap_copy(sn, true);
+            }
+            P.stamp = ++park_clock;
+            park_cur = si, park_dirty = pos;
+            {
+                const double dt = (now() - t0) * 1e3;
+                P.ins++, P.in_ms += dt, P.saved += (uint64_t) pos, P.t_used = now();
+                park_tot.ins++, park_tot.in_ms += dt, park_tot.saved += (uint64_t) pos;
+            }
+            park_note("in %d positions (%s)%s in %.0f ms", pos, end ? "its end" : "its latest prompt",
+                      P.disk ? " from the disk" : "", (now() - t0) * 1e3);
+        };
+        // PARK {json}: the kept conversations for the server's /park (the dashboard's), a line before every DONE -
+        // the slots (their session tags, positions, where, the copies' counts and time, bytes written, positions
+        // their copies back saved), the one in the model, the pinned RAM and the totals since the engine started
+        auto park_json = [&]() {
+            std::string s;
+            char b[640];
+            const double tn = now();
+            std::snprintf(b, sizeof b,
+                          "PARK {\"n\":%d,\"pinned_b\":%zu,\"free_b\":%zu,\"cap_b\":%zu,\"floor_b\":%zu,"
+                          "\"pos_b\":%.1f,\"disk_on\":%d,\"min\":%d,\"win\":%d,"
+                          "\"model\":{\"conv\":\"%llu\",\"sub\":%d,\"pos\":%zu,\"slot\":%d},"
+                          "\"tot\":{\"ins\":%llu,\"outs\":%llu,\"in_ms\":%.1f,\"out_ms\":%.1f,\"wr_b\":%llu,"
+                          "\"saved\":%llu,\"drops\":%llu,\"evicts\":%llu,\"noroom\":%llu},\"slots\":[",
+                          park_n, park_total, park_free.size() * park_chunk_b, park_cap, park_floor,
+                          park_chunk_b / (double) kParkChunk, park_disk_ok ? 1 : 0, park_min, park_win,
+                          (unsigned long long) cur_conv, cur_sub ? 1 : 0, hist.size(), park_cur,
+                          (unsigned long long) park_tot.ins, (unsigned long long) park_tot.outs, park_tot.in_ms,
+                          park_tot.out_ms, (unsigned long long) park_tot.wr_b, (unsigned long long) park_tot.saved,
+                          (unsigned long long) park_tot.drops, (unsigned long long) park_tot.evicts,
+                          (unsigned long long) park_tot.noroom);
+            s += b;
+            for (int i = 0; i < (int) parked.size(); ++i) {
+                const Parked& P = parked[i];
+                const size_t ram_b = P.chunks.size() * park_chunk_b + (P.fixed ? park_fixed_alloc : 0);
+                std::snprintf(b, sizeof b,
+                              "%s{\"i\":%d,\"used\":%d,\"conv\":\"%llu\",\"sub\":%d,\"pos\":%zu,\"disk\":%d,"
+                              "\"ram_b\":%zu,\"disk_b\":%zu,\"ins\":%d,\"outs\":%d,\"in_ms\":%.1f,\"out_ms\":%.1f,"
+                              "\"wr_b\":%llu,\"saved\":%llu,\"age_s\":%.1f}",
+                              i ? "," : "", i, P.used ? 1 : 0, (unsigned long long) P.conv, P.sub ? 1 : 0,
+                              P.used ? P.hist.size() : (size_t) 0, P.disk ? 1 : 0, ram_b, P.dchunks * park_chunk_b,
+                              P.ins, P.outs, P.in_ms, P.out_ms, (unsigned long long) P.wr_b,
+                              (unsigned long long) P.saved, P.t_used > 0 ? tn - P.t_used : -1.0);
+                s += b;
+            }
+            s += "]}";
+            std::printf("%s\n", s.c_str());
+        };
+        // IK2_PARK_KEEP, the engine ending: every conversation to its file - the parked ones in pinned RAM first
+        // (their chunks free for the one in the model), then the one in the model (a slot of its own, one past
+        // IK2_PARK_N if need be), then each one's fixed block after its rows and its .meta
+        auto park_save_all = [&]() {
+            const double t0 = now();
+            for (int i = 0; i < (int) parked.size(); ++i)
+                if (parked[i].used && !parked[i].disk) (void) park_to_disk(i);
+            if ((int) hist.size() >= park_min) {
+                if (park_cur < 0 && std::all_of(parked.begin(), parked.end(), [](const Parked& P) { return P.used; }))
+                    parked.emplace_back();
+                if (!park_out(-1)) park_note("kept: no room for the conversation in the model (%zu positions)", hist.size());
+            }
+            int kept = 0;
+            // (the stamps in the .meta: this engine's order after every former engine's - its start's time first)
+            const uint64_t wall = (uint64_t) std::time(nullptr) << 24;
+            for (int i = 0; i < (int) parked.size(); ++i) {
+                Parked& P = parked[i];
+                if (!P.used || (!P.disk && !park_to_disk(i))) continue;
+                if (!park_file_io(P.fd, P.fixed, park_fixed_pad, park_file_b, true) || !park_file_sync(P.fd)) {
+                    park_note("kept: a write to %s failed", P.path.c_str());
+                    continue;
+                }
+                ParkMeta m;
+                m.fp = park_fp, m.stamp = wall + P.stamp, m.n_host = P.n_host, m.p0 = P.pt[0].pos, m.p1 = P.pt[1].pos;
+                m.abl = P.abl, m.hist = P.hist, m.sig = P.sig, m.last = P.last;
+                if (park_meta_write(P.path + ".meta", m)) ++kept;
+                else park_note("kept: cannot write %s.meta", P.path.c_str());
+            }
+            park_note("kept %d conversations on the disk for the next start (%.0f ms)", kept, (now() - t0) * 1e3);
+        };
+        // IK2_PARK_KEEP, the engine starting: the conversations a former engine with this setup kept, the newest
+        // IK2_PARK_N of them, back as parked conversations on the disk (their fixed blocks read to pinned RAM, their
+        // rows read when a request takes them); the .meta files deleted as read, the files of none taken deleted
+        auto park_load_all = [&]() {
+            namespace fs = std::filesystem;
+            const double t0 = now();
+            std::vector<std::pair<ParkMeta, std::string>> found;   // (its meta, its file)
+            std::vector<std::string> files;
+            std::error_code ec;
+            std::vector<fs::path> names;   // (read first: nothing deleted while the folder is listed)
+            for (const auto& e : fs::directory_iterator(park_dir, ec)) names.push_back(e.path());
+            for (const fs::path& e : names) {
+                const std::string p = e.string(), name = e.filename().string();
+                if (name.rfind("conv-", 0) != 0) continue;
+                if (name.size() > 8 && name.compare(name.size() - 8, 8, ".kv.meta") == 0) {
+                    ParkMeta m;
+                    const std::string kv = p.substr(0, p.size() - 5);
+                    if (park_meta_read(p, m) && m.fp == park_fp && m.n_host >= park_min && m.n_host <= ctx &&
+                        (int) m.hist.size() == m.n_host && m.p0 == m.n_host && m.p1 < m.n_host && fs::exists(kv))
+                        found.push_back({std::move(m), kv});
+                    std::remove(p.c_str());
+                } else if (name.size() > 3 && name.compare(name.size() - 3, 3, ".kv") == 0) {
+                    files.push_back(p);
+                } else {
+                    std::remove(p.c_str());   // (a .meta.tmp a crash left)
+                }
+            }
+            std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first.stamp > b.first.stamp; });
+            if ((int) found.size() > park_n) found.resize(park_n);
+            std::reverse(found.begin(), found.end());   // (the oldest first: the stamps keep their order)
+            std::vector<std::string> taken;   // (and those left for a later start)
+            int si = 0;
+            for (size_t fi = 0; fi < found.size(); ++fi) {
+                auto& [m, kv] = found[fi];
+                while (si < (int) parked.size() && parked[si].used) ++si;
+                if (si >= (int) parked.size()) break;
+                Parked& P = parked[si];
+                if (!P.fixed && (P.fixed = park_alloc(park_fixed_alloc)) != nullptr) park_layout(P);
+                if (!P.fixed) {   // (the RAM short now: this one and the newer ones left on the disk for a later start)
+                    park_note("kept: no pinned RAM for a conversation of %d positions: %zu left on the disk",
+                              m.n_host, found.size() - fi);
+                    for (size_t j = fi; j < found.size(); ++j)
+                        if (park_meta_write(found[j].second + ".meta", found[j].first)) taken.push_back(found[j].second);
+                    break;
+                }
+#if defined(__linux__)
+                const int fd = open(kv.c_str(), O_RDWR | O_DIRECT);
+#else
+                const int fd = -1;
+#endif
+                if (fd < 0 || !park_file_io(fd, P.fixed, park_fixed_pad, park_file_b, false)) {
+                    if (fd >= 0) close(fd);
+                    park_note("kept: cannot read %s", kv.c_str());
+                    continue;
+                }
+                P.fd = fd, P.path = kv, P.disk = true;
+                P.dchunks = ((size_t) m.n_host + kParkChunk - 1) / kParkChunk;
+                P.n_host = m.n_host;
+                P.pt[0].pos = m.p0, P.pt[1].pos = m.p1;
+                P.hist = std::move(m.hist), P.sig = std::move(m.sig), P.last = std::move(m.last);
+                P.abl = m.abl;
+                P.used = true, P.stamp = ++park_clock, P.born = P.stamp;
+                taken.push_back(kv);
+                park_note("kept: a conversation of %d positions back from the disk", P.n_host);
+            }
+            for (const std::string& f : files)
+                if (std::find(taken.begin(), taken.end(), f) == taken.end()) std::remove(f.c_str());
+            park_lend_set();
+            if (!files.empty())
+                park_note("kept: %zu of %zu files kept (%.0f ms)", taken.size(), files.size(), (now() - t0) * 1e3);
+        };
+        if (park_keep) park_load_all();
         while (next_line(line)) {
             std::istringstream in(line);
             std::string cmd, stops_s, ids_s, emb_path;
             int max_new = 0, top_k = 0, spec_key = 0, abl_key = -1;   // (abl_key: GEN ablate=0|1, -1 as started)
             double temp = 0, top_p = 1;
             long long seed = -1;
+            uint64_t req_conv = 0;   // (GEN conv=<n>: the client's session, IK2_PARK's; 0 unknown)
+            bool req_sub = false;    // (GEN sub=1: that session a subagent's)
             in >> cmd;
             if (cmd == "QUIT") {
                 pop_dump();
                 break;
+            }
+            // PARKCMD <op> [slot]: IK2_PARK's controls between requests (the dashboard's buttons; the server sends it with
+            // no request in flight).  "drop <slot>": that conversation given up - and the model's own state with it when
+            // the slot is the one the model's conversation came from; "disk <slot>": that conversation to the disk (its
+            // pinned RAM free for the others); "free": one slot made free (a subagent's first, then the least recently
+            // used, never the model's).  The answer, after the PARK line: "PARKCMD ok|err <op> <slot> <text>".
+            if (cmd == "PARKCMD") {
+                std::string op, slot_s, text;
+                in >> op >> slot_s;
+                int slot = -1;
+                if (!slot_s.empty() && slot_s.size() < 6 && slot_s.find_first_not_of("0123456789") == std::string::npos)
+                    slot = std::atoi(slot_s.c_str());
+                const bool valid = slot >= 0 && slot < (int) parked.size() && parked[slot].used;
+                bool ok = false;
+                if (!serve_maya || !park_on) {
+                    text = "IK2_PARK is off";
+                } else if (op == "free") {
+                    int v = -1, nfree = -1;
+                    for (int i = 0; i < (int) parked.size(); ++i) {
+                        if (!parked[i].used) {
+                            if (nfree < 0) nfree = i;
+                            continue;
+                        }
+                        if (i == park_cur) continue;   // (the one the model's conversation came from: not this way)
+                        if (v < 0 || (parked[i].sub != parked[v].sub ? parked[i].sub : parked[i].stamp < parked[v].stamp)) v = i;
+                    }
+                    if (nfree >= 0) {
+                        ok = true, slot = nfree, text = "a slot is already free";
+                    } else if (v < 0) {
+                        text = "no slot to free but the model's own: drop it by its number";
+                    } else {
+                        park_note("gave up a parked %s of %zu positions (asked: one slot to free)",
+                                  parked[v].sub ? "subagent's conversation" : "conversation", parked[v].hist.size());
+                        park_drop(v);
+                        park_tot.drops++;
+                        ok = true, slot = v, text = "slot freed";
+                    }
+                } else if (op == "drop") {
+                    if (!valid) {
+                        text = "no conversation in that slot";
+                    } else {
+                        const bool mirror = slot == park_cur;
+                        park_note("dropped the parked conversation of %zu positions in slot %d (asked%s)",
+                                  parked[slot].hist.size(), slot, mirror ? "; the model's state with it" : "");
+                        park_drop(slot);
+                        park_tot.drops++;
+                        if (mirror) reset(), cur_conv = 0, cur_sub = false;
+                        ok = true, text = "dropped";
+                    }
+                } else if (op == "disk") {
+                    if (!valid) text = "no conversation in that slot";
+                    else if (parked[slot].disk) ok = true, text = "already on the disk";
+                    else if (!park_disk_ok) text = "the disk is off";
+                    else if (!park_to_disk(slot)) text = "could not write it to the disk";
+                    else ok = true, text = "on the disk";
+                } else {
+                    text = "unknown operation (drop, disk, free)";
+                }
+                if (serve_maya) {
+                    if (park_on) park_json();
+                    std::printf("PARKCMD %s %s %d %s\n", ok ? "ok" : "err", op.empty() ? "-" : op.c_str(), slot, text.c_str());
+                    std::fflush(stdout);
+                }
+                continue;
             }
             // GENI: GEN with the request's pictures - "GENI <max_new> [key=value ...] <pictures file> <ids>", the file
             // the image encoder's rows (SVE1 records back to back), one row an image token of the ids in order
@@ -10050,6 +10985,8 @@ int main(int argc, char** argv) {
                     else if (k == "starts") starts.parse(v, c.n_vocab);
                     else if (think_key(tc, k, v, c.n_vocab)) {}
                     else if (k == "ablate") abl_key = std::atoi(v.c_str()) != 0 ? 1 : 0;   // (--ablate: this request's)
+                    else if (k == "conv") req_conv = std::strtoull(v.c_str(), nullptr, 10);
+                    else if (k == "sub") req_sub = std::atoi(v.c_str()) != 0;
                 }
                 stops = eos_ids;
             } else {
@@ -10115,6 +11052,80 @@ int main(int argc, char** argv) {
                             dn > 0 ? dt * 1e3 / dn : 0.0, tier_kv(dn, (long long) hist.size()).c_str(), dr.c_str());
                 stat_n = made, stat_t = t_now;
             };
+            const uint64_t conv_before = cur_conv;   // (the tags the model's conversation had before this request:
+            const bool sub_before = cur_sub;         //  back to them if the request is cancelled and the state is the old one's)
+            bool took_conv = false;
+            auto park_pick = [&](const Parked& P, int Lb) -> int {   // (the point of P the request goes on from: its end when
+                                                                      //  it starts with all of P, else the latest point <= Lb)
+                if (P.pt[0].pos == Lb && (Lb < (int) ids.size() || !P.last.empty())) return Lb;
+                int pp = -1;
+                for (int k = 1; k < 3; ++k)
+                    if (P.pt[k].pos >= 0 && P.pt[k].pos <= Lb && P.pt[k].pos < (int) ids.size() && P.pt[k].pos > pp)
+                        pp = P.pt[k].pos;
+                return pp;
+            };
+            if (park_on) {   // (IK2_PARK: the model's conversation copied out, a parked one copied back)
+                const bool want_abl = abl::loaded && (abl_key >= 0 ? abl_key != 0 : abl::dflt);
+                auto common = [&](const std::vector<int>& h, const std::vector<uint64_t>& hs) {
+                    size_t l = 0;
+                    while (l < h.size() && l < ids.size() && h[l] == ids[l] && (l < hs.size() ? hs[l] : 0) == sig[l]) ++l;
+                    return (int) l;
+                };
+                const int La = !abl::loaded || want_abl == abl::on[g_slot_cur] ? common(hist, hist_sig) : 0;
+                int top = -1;   // (its latest prompt's end: a request well short of it is another conversation's)
+                for (const auto& sn : snaps) top = std::max(top, sn.pos);
+                const bool leave = (top >= 0 ? top : (int) hist.size()) - La >= park_win && (int) hist.size() >= park_min;
+                int bi = -1, bp = -1;   // (the parked conversation, and the point the request reaches)
+                for (int i = 0; i < (int) parked.size(); ++i) {
+                    const Parked& P = parked[i];
+                    if (!P.used || i == park_cur || (abl::loaded && P.abl != want_abl)) continue;
+                    const int Lb = common(P.hist, P.sig);
+                    const int pp = park_pick(P, Lb);
+                    if (pp > bp) bp = pp, bi = i;
+                }
+                const bool take = bi >= 0 && bp >= La + park_win;
+                took_conv = take;
+                // GEN conv=<n>: a request of a client session that does not reach that session's conversation AND
+                // brings a conversation of its own (>= park_win tokens past what they share: a compaction, a revert
+                // that went on) left it for good: the one in the model is given up instead of copied out, and so is a
+                // parked one of that session the request does not go back to - no copy, no disk.
+                // A request that stays INSIDE the conversation (< park_win tokens past it) says nothing of the kind:
+                // opencode sends a stale copy with one message less beside a step's request, a /btw ends in other
+                // words, a retry repeats an old one - the 01/12 drops of live 165-220K conversations were these. Those
+                // keep the copy-out of the plain IK2_PARK (the conversation comes back with its session's next step).
+                const bool same = (top >= 0 ? top : (int) hist.size()) - La < park_win;   // (leave, short ones too)
+                const int fresh = (int) ids.size() - La;   // (the request's tokens the conversation in the model lacks)
+                if (req_conv) {
+                    for (int i = 0; i < (int) parked.size(); ++i) {
+                        if (!parked[i].used || parked[i].conv != req_conv || i == park_cur || (take && i == bi)) continue;
+                        if ((int) ids.size() - common(parked[i].hist, parked[i].sig) < park_win) continue;   // (inside it: kept)
+                        park_note("dropped a parked conversation of %zu positions (its session went on without it)",
+                                  parked[i].hist.size());
+                        park_drop(i);
+                        park_tot.drops++;
+                    }
+                }
+                if (req_conv && leave && cur_conv == req_conv && fresh >= park_win) {
+                    park_note("dropped the conversation in the model, %zu positions (its session went on without it)",
+                              hist.size());
+                    if (park_cur >= 0) park_drop(park_cur);
+                    park_cur = -1;
+                    park_tot.drops++;
+                } else if (leave || take) {
+                    if (req_conv && leave && cur_conv == req_conv)
+                        park_note("kept the conversation in the model, %zu positions (the request stays inside it: %d new tokens)",
+                                  hist.size(), fresh);
+                    if ((int) hist.size() >= park_min && !park_out(take ? bi : -1))
+                        park_note("no room for a conversation of %zu positions", hist.size()), park_tot.noroom++;
+                    park_cur = -1;   // (the model's state goes on as another conversation's)
+                }
+                // (the tags of the conversation the request makes: its own; a parked one's taken back; the one in
+                //  the model's when the request goes on with it)
+                if (req_conv) cur_conv = req_conv, cur_sub = req_sub;
+                else if (take) cur_conv = parked[bi].conv, cur_sub = parked[bi].sub;
+                else if (!same) cur_conv = 0, cur_sub = false;
+                if (take) park_in(bi, bp);
+            }
             size_t L = 0;   // (a picture's position is the same only with the same rows: its hash beside its token)
             if (abl::loaded) {   // (--ablate: the conversation's setting; the state kept was read with one - the other starts over)
                 const bool want = abl_key >= 0 ? abl_key != 0 : abl::dflt;
@@ -10131,8 +11142,30 @@ int main(int argc, char** argv) {
                     if (snaps[i].pos >= 0 && snaps[i].pos <= (int) L && snaps[i].pos < (int) ids.size() &&
                         (best < 0 || snaps[i].pos > snaps[best].pos))
                         best = i;
+                // IK2_PARK: the parked copy the model's conversation came from (park_cur) can take the request further
+                // than the ring: it keeps every row and the points of its end and of its latest prompt's end. A request
+                // that differs from the model's state where the ring has no point at or before it (the copy back emptied
+                // the ring; or the only point is the end of a prompt that goes on past the divergence: a retry, a /btw,
+                // the same step again with another tail) runs from the copy's point and not from the start
+                int pp = -1;
+                if (park_on && park_cur >= 0 && parked[park_cur].used &&
+                    (!abl::loaded || parked[park_cur].abl == abl::on[g_slot_cur]) &&
+                    !(L == hist.size() && L == ids.size() && !last.empty())) {
+                    const Parked& P = parked[park_cur];
+                    size_t Lb = 0;
+                    while (Lb < P.hist.size() && Lb < ids.size() && P.hist[Lb] == ids[Lb] &&
+                           (Lb < P.sig.size() ? P.sig[Lb] : (uint64_t) 0) == sig[Lb])
+                        ++Lb;
+                    pp = park_pick(P, (int) Lb);
+                }
+                const int rm = best >= 0 ? snaps[best].pos : 0;
                 if (L == hist.size() && L == ids.size() && !last.empty()) {
                     // (the same tokens again: the last logits answer)
+                } else if (pp >= rm + park_win) {
+                    park_note("back to the parked copy's point at %d (the ring had %d; the request differs at %zu of %zu)",
+                              pp, rm, L, hist.size());
+                    park_in(park_cur, pp);
+                    L = hist.size();   // (a copy that could not be read: the request from the start)
                 } else if (best >= 0) {
                     const int sp = snaps[best].pos;
                     snap_copy(snaps[best], false);
@@ -10147,6 +11180,9 @@ int main(int argc, char** argv) {
                 }
             }
             const int cached = (int) L;
+            mark_last = (int) L;
+            pp_done = L;
+            park_dirty = std::min(park_dirty, cached);   // (IK2_PARK: the rows from here on are this request's)
             const double t0 = now();
             const uint64_t miss0 = dev_cache(0).misses, bytes0 = dev_cache(0).bytes_up;
             for (auto& v : g_cnt_hist) v = 0;
@@ -10177,6 +11213,8 @@ int main(int argc, char** argv) {
                                         (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L);
                             std::fflush(stdout);
                         }
+                        pp_done = p0 + n;
+                        snap_mark((int) (p0 + n), (int) ids.size());
                     }
                     big_end(g_dev[0].W, dev_cache(0), bs);
                 } else {
@@ -10203,11 +11241,47 @@ int main(int argc, char** argv) {
                                         (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L);
                             std::fflush(stdout);
                         }
+                        pp_done = p0 + n;
+                        snap_mark((int) (p0 + n), (int) ids.size());
                     }
                 }
             }
             if (cancelled) {
-                reset();
+                // (a prompt half run: the rows from `cached` on and the recurrent state are this request's, but the
+                //  conversation the model had before it - its rows below `cached` and the ring's points at or before
+                //  hist.size() - is whole: back to the latest of those points, the start only when there is none)
+                //  (a point past hist.size() is a mark of this very prompt: the model has read the request's tokens up
+                //  to it, so they are the conversation's now and a retry goes on from there)
+                //  The cancel is looked at between passes, so every pass that ran is whole in the state: the request's
+                //  tokens up to pp_done are the conversation's now, and a retry goes on from there.
+                int cb = -1;
+                for (int i = 0; i < (int) snaps.size(); ++i)
+                    if (snaps[i].pos >= 0 && snaps[i].pos < (int) ids.size() && (cb < 0 || snaps[i].pos > snaps[cb].pos))
+                        cb = i;
+                if (pp_done > hist.size()) {
+                    hist.assign(ids.begin(), ids.begin() + pp_done);
+                    hist_sig.assign(sig.begin(), sig.begin() + std::min<size_t>(sig.size(), pp_done));
+                    last.clear();
+                    for (auto& sn : snaps)
+                        if (sn.pos > (int) pp_done) sn.pos = -1;
+                } else if (cb >= 0) {
+                    const int sp = snaps[cb].pos;
+                    snap_copy(snaps[cb], false);
+                    for (auto& sn : snaps)
+                        if (sn.pos > sp) sn.pos = -1;
+                    if (sp > (int) hist.size()) {
+                        hist.assign(ids.begin(), ids.begin() + sp);
+                        hist_sig.assign(sig.begin(), sig.begin() + std::min<size_t>(sig.size(), (size_t) sp));
+                    } else {
+                        hist.resize(sp);
+                        if (hist_sig.size() > (size_t) sp) hist_sig.resize(sp);
+                        if (!took_conv) cur_conv = conv_before, cur_sub = sub_before;   // (the state is the old one's again)
+                    }
+                    last.clear();
+                } else {
+                    reset();
+                }
+                if (serve_maya && park_on) park_json();
                 if (serve_maya) std::printf("DONE 0 %zu %.1f 0 cancel 0 0 %d 0 0\n", ids.size(), (now() - t0) * 1e3, cached);
                 else std::printf("@END cancelled %zu %d %.3f %.3f\n", ids.size(), cached, now() - t0, 0.0);
                 std::fflush(stdout);
@@ -10405,6 +11479,7 @@ int main(int argc, char** argv) {
             if (serve_maya) stat_line(n_out, now());
             unsigned long long ph1 = 0, pn1 = 0;
             pick_counts(n_out, ph1, pn1);
+            if (serve_maya && park_on) park_json();   // (PARK: the server's /park, before DONE ends the request)
             if (serve_maya)   // (DONE's 6th and 7th fields: this answer's drafts kept and offered; 9th, 10th its picks
                               //  found in VRAM and all its picks)
                 std::printf("DONE %d %zu %.1f %.1f %s %llu %llu %d %llu %llu\n", n_out, ids.size(), (t1 - t0) * 1e3,
@@ -10417,6 +11492,7 @@ int main(int argc, char** argv) {
             busy = false;
             g_wd_busy = false;
         }
+        if (park_keep) park_save_all();
         g_offs.lane.reset();   // (the CPU lane's thread polls mapped memory: stopped before the driver goes)
         std::fflush(stdout);
         std::_Exit(0);   // (QUIT / end of input: out at once, as maya-hy4 - the OS frees the pinned runs and the driver's state)

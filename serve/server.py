@@ -842,6 +842,23 @@ SAMPLING_TYPES = (("temperature", False), ("top_p", False), ("min_p", False), ("
                   ("penalty_last_n", True), ("seed", True))
 
 
+def park_tag(headers, req: dict) -> dict | None:
+    """IK2_PARK's tags for an opencode agent's turn (Inkling 2's engine, GEN conv= sub=): its session
+    (x-opencode-session-id, an FNV-1a hash of it) and whether that session is a subagent's
+    (x-opencode-parent-session-id).  The engine gives up a conversation its session went on without (a compaction)
+    instead of copying it out, and keeps a subagent's in pinned RAM only.  None: no session header, or no tools (a
+    title, a summary: not an agent's turn) - the engine parks as without tags."""
+    sid = (headers.get("x-opencode-session-id") or "").strip() if headers is not None else ""
+    if not sid or not req.get("tools"):
+        return None
+    h = 0xCBF29CE484222325
+    for b in sid.encode():
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    h &= (1 << 63) - 1
+    parent = (headers.get("x-opencode-parent-session-id") or "").strip()
+    return {"conv": h or 1, "sub": 1 if parent else 0, "sid": sid[:40], "parent": parent[:40] or None}
+
+
 def check_request_sampling(req: dict) -> None:
     """A request's sampling fields, read the way the run config's are, or a 400 (ValueError) that names the field.
     Some clients send numbers as strings ("temperature": "0.7"): read and used.  A value that cannot be read as its
@@ -1477,6 +1494,55 @@ class StrataEngine:
         if len(f) >= 11:                                  # decode hit rate fields
             self.last.update(hits=int(f[9]), lookups=int(f[10]))
 
+    PARK_SESSIONS_MAX = 64   # (GET /park: the sessions' figures kept, the least recently seen dropped first)
+
+    def _parse_park(self, line: str) -> None:
+        """PARK {json} (Inkling 2's engine with IK2_PARK, a line before every DONE): its kept conversations - the
+        slots, the one in the model, the pinned RAM and the totals - for GET /park (the orquestrator's dashboard)."""
+        try:
+            d = json.loads(line[5:])
+        except ValueError:
+            return
+        if isinstance(d, dict):
+            d["ts"] = time.time()
+            self.__dict__["park_state"] = d
+
+    def _park_count(self, sampling) -> None:
+        """A request's figures (its DONE) under its opencode session (park_tag; "0": no session) for GET /park: the
+        requests, their prompt tokens, the tokens the conversation cache already held, the prompt reads' time."""
+        last = self.last or {}
+        if not last.get("prompt_tokens"):
+            return
+        p = (sampling or {}).get("_park")
+        key = str(int(p["conv"])) if isinstance(p, dict) else "0"
+        lock = self.__dict__.setdefault("_park_lock", threading.Lock())
+        now = time.time()
+        with lock:
+            book = self.__dict__.setdefault("park_sessions", {})
+            r = book.get(key)
+            if r is None:
+                r = book[key] = {"conv": key, "sid": p.get("sid") if isinstance(p, dict) else None,
+                                 "parent": p.get("parent") if isinstance(p, dict) else None,
+                                 "sub": bool(p.get("sub")) if isinstance(p, dict) else False,
+                                 "requests": 0, "prompt_tokens": 0, "reused_tokens": 0, "prompt_ms": 0.0,
+                                 "first_ts": now}
+            r["requests"] += 1
+            r["prompt_tokens"] += int(last.get("prompt_tokens") or 0)
+            r["reused_tokens"] += int(last.get("reused") or 0)
+            r["prompt_ms"] += float(last.get("prompt_ms") or 0.0)
+            r["last_ts"] = now
+            if len(book) > self.PARK_SESSIONS_MAX:
+                for k in sorted(book, key=lambda k: book[k].get("last_ts", 0))[:len(book) - self.PARK_SESSIONS_MAX]:
+                    del book[k]
+
+    def park_view(self) -> dict:
+        """GET /park: the engine's last PARK line (None: no IK2_PARK, or no request yet) and the sessions' figures."""
+        lock = self.__dict__.setdefault("_park_lock", threading.Lock())
+        with lock:
+            sessions = sorted((dict(r) for r in self.__dict__.get("park_sessions", {}).values()),
+                              key=lambda r: r.get("last_ts", 0), reverse=True)
+        return {"ts": time.time(), "engine": self.__dict__.get("park_state"), "sessions": sessions}
+
     def _asked_end(self) -> int:
         """How many times the server told the engine to cut whatever runs (STOP for all, QUIT, WRAP): a request
         compares it with its own start's (_ended_itself)."""
@@ -1669,6 +1735,14 @@ class StrataEngine:
         so a line without the key is the line - and the answer - as before).  An engine without a direction ignores it."""
         return " ablate=1" if sampling.get("ablate") is True else ""
 
+    def park_key(self, sampling: dict) -> str:
+        """`conv=<n> sub=0|1`: the request's opencode session (park_tag), sent only to an engine that says INFO
+        park_conv=1 (Inkling 2's with IK2_PARK) - any other line is as before."""
+        p = sampling.get("_park")
+        if not isinstance(p, dict) or (getattr(self, "info", None) or {}).get("park_conv") != 1:
+            return ""
+        return f" conv={int(p['conv'])} sub={1 if p.get('sub') else 0}"
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
@@ -1681,8 +1755,8 @@ class StrataEngine:
         self.progress = None
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        keys = self.sampling_keys(sampling or {}) + self.park_key(sampling or {})
+        head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             turn_mark("gen_start")
             if prompt_memo_on():
@@ -1757,8 +1831,11 @@ class StrataEngine:
                     self._parse_stat(line)
                 elif line.startswith("NOTE "):                # what happens to the kept conversations
                     print("[maya] " + line[5:].strip(), flush=True)
+                elif line.startswith("PARK "):                # ... and their figures (GET /park)
+                    self._parse_park(line)
                 elif line.startswith("DONE"):
                     self._parse_done(line)
+                    self._park_count(sampling)
                     done = True
                     self._ended_itself(cancel, ends0)
                     return
@@ -1807,11 +1884,15 @@ class StrataEngine:
                     if line.startswith("STAT "):
                         self._parse_stat(line)   # the final snapshot can follow EOS or the consumer's last token
                         continue
+                    if line.startswith("PARK "):
+                        self._parse_park(line)
+                        continue
                     if line.startswith("ERR"):
                         self._done_after_err()
                         break
                     if line.startswith("DONE"):
                         self._parse_done(line)
+                        self._park_count(sampling)
                         if said:
                             print(f"[maya] the stopped request ended after {heard - t0:.0f} s", flush=True)
                         break
@@ -1839,6 +1920,8 @@ class StrataEngine:
                 self._parse_stat(line)
             elif line.startswith("NOTE "):
                 print("[maya] " + line[5:].strip(), flush=True)
+            elif line.startswith("PARK "):
+                self._parse_park(line)
             else:
                 return                                  # (not this request's end: dropped, as before)
 
@@ -1861,6 +1944,38 @@ class StrataEngine:
             if got.startswith(expect):
                 return got.strip()
             if got.startswith("ERR"):
+                raise ValueError(got[4:].strip())
+
+    def park_command(self, op: str, slot: int | None = None, timeout: float = 120.0) -> dict:
+        """PARKCMD between requests (IK2_PARK's dashboard buttons: drop / disk / free) -> {"ok", "op", "slot", "text"}; the
+        NOTE and PARK lines that come first reach the log and GET /park.  The caller holds the service's FIFO, so no
+        request is reading the lines."""
+        if op not in ("drop", "disk", "free"):
+            raise ValueError("unknown operation (drop, disk, free)")
+        if op != "free" and slot is None:
+            raise ValueError("this operation needs a slot")
+        line = f"PARKCMD {op}" + (f" {int(slot)}" if slot is not None else "")
+        try:
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
+        except OSError:
+            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+        end = time.time() + timeout
+        while True:
+            try:
+                got = self.lines.get(timeout=max(0.1, end - time.time()))
+            except queue.Empty:
+                raise ValueError("the engine did not answer PARKCMD") from None
+            if got is None:
+                raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+            if got.startswith("NOTE "):
+                print("[maya] " + got[5:].strip(), flush=True)
+            elif got.startswith("PARK "):
+                self._parse_park(got)
+            elif got.startswith("PARKCMD "):
+                f = got.strip().split(None, 4)
+                return {"ok": f[1] == "ok", "op": f[2], "slot": int(f[3]), "text": f[4] if len(f) > 4 else ""}
+            elif got.startswith("ERR"):
                 raise ValueError(got[4:].strip())
 
     def wrap(self):
@@ -7059,6 +7174,10 @@ def make_handler(svc: Service):
                     slots = [{"id": i, "n_ctx": svc.engine.max_context,
                               "is_processing": busy if n_slots == 1 else i < active} for i in range(n_slots)]
                     self._json(200, slots if loaded else [])
+            elif path == "/park":   # (IK2_PARK's kept conversations and the sessions' cache figures: the dashboard's)
+                if self._authorized():
+                    view = getattr(svc.engine, "park_view", None)
+                    self._json(200, view() if callable(view) else {"ts": time.time(), "engine": None, "sessions": []})
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
@@ -7096,6 +7215,9 @@ def make_handler(svc: Service):
             try:
                 if path in ("/models/load", "/models/unload"):
                     self._llamacpp_model(path.rsplit("/", 1)[1])
+                    return
+                if path in ("/park/drop", "/park/disk", "/park/free"):
+                    self._park_command(path.rsplit("/", 1)[1])
                     return
                 if path.startswith("/v1/responses/") and path.endswith("/cancel"):
                     self._response_cancel(path)
@@ -7353,6 +7475,29 @@ def make_handler(svc: Service):
                 return
             self._json(202, {"update": state})
 
+        def _park_command(self, op):
+            """IK2_PARK's buttons (the orquestrator's dashboard): drop a kept conversation, put one on the disk (standby),
+            or free a slot - one control line to the engine, between the requests (the one in flight finishes first)."""
+            body = self._body()
+            run = getattr(svc.engine, "park_command", None)
+            if not callable(run):
+                self._json(404, {"error": {"message": "this engine keeps no conversations (IK2_PARK)"}})
+                return
+            try:
+                req = json.loads(body or b"{}")
+                slot = req.get("slot") if isinstance(req, dict) else None
+                slot = int(slot) if slot is not None else None
+                with svc.fifo:                                   # the request in flight finishes first
+                    res = run(op, slot)
+            except (ValueError, TypeError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            except EngineDied as e:
+                self._json(503, {"error": {"type": "engine_died", "message": str(e)}})
+                return
+            print(f"[maya] park {op}" + (f" slot {slot}" if slot is not None else "") + f": {res['text']}", flush=True)
+            self._json(200 if res["ok"] else 409, res)
+
         def _settings(self):
             # They change what every client gets, so only the app's own page may set them
             body = self._body()
@@ -7510,6 +7655,9 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
+            park = park_tag(self.headers, req)                 # (an opencode session's turn: IK2_PARK's tags)
+            if park:
+                req["_park"] = park
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)

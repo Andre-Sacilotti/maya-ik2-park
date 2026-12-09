@@ -970,6 +970,26 @@ void write_context(Drafter* d, const float* taps, int ld, int r0, int m, int pos
     }
 }
 
+void context_cache(Drafter* d, uint8_t** k, uint8_t** v, size_t* row_bytes, int* cap) {
+    *k = *v = nullptr, *row_bytes = 0, *cap = 0;
+    const size_t KD = (size_t) d->KV * 128;
+    for (auto& l : d->L) {
+        if (l.local) continue;
+        if (l.kc16) *k = (uint8_t*) l.kc16, *v = (uint8_t*) l.vc16, *row_bytes = KD * 2;
+        else if (l.kc8) *k = l.kc8, *v = l.vc8, *row_bytes = KD;
+        else *k = (uint8_t*) l.kc, *v = (uint8_t*) l.vc, *row_bytes = KD * 4;
+        *cap = l.cap;
+    }
+}
+
+void window_state(Drafter* d, std::vector<std::pair<void*, size_t>>& out) {
+    out.clear();
+    const size_t KD = (size_t) d->KV * 128;
+    for (auto& l : d->L)
+        if (l.local) out.push_back({l.kc, (size_t) l.cap * KD * 4}), out.push_back({l.vc, (size_t) l.cap * KD * 4});
+    out.push_back({d->f_rnn, (size_t) d->C * 4});
+}
+
 void set_f_rnn(Drafter* d, const float* taps, int ld, int row) {
     k::mix_rms(taps + (size_t) row * d->C, d->taps, (size_t) ld * d->C, 1, d->C, d->alpha + d->L.size() * d->taps, d->mk_dflare,
                d->eps, d->f_rnn, d->s);
